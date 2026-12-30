@@ -48,5 +48,15 @@ if errorlevel 1 exit /b 1
 "%BUILDDIR%\test_filter_logic.exe"
 if errorlevel 1 exit /b 1
 
+cl /nologo /utf-8 /W4 /WX /Fo"%BUILDDIR%\\" /Fe"%BUILDDIR%\test_update_check.exe" "%TESTDIR%test_update_check.c"
+if errorlevel 1 exit /b 1
+"%BUILDDIR%\test_update_check.exe"
+if errorlevel 1 exit /b 1
+
+cl /nologo /utf-8 /W4 /WX /Fo"%BUILDDIR%\\" /Fe"%BUILDDIR%\test_file_assoc.exe" "%TESTDIR%test_file_assoc.c" /link advapi32.lib shlwapi.lib shell32.lib user32.lib
+if errorlevel 1 exit /b 1
+"%BUILDDIR%\test_file_assoc.exe"
+if errorlevel 1 exit /b 1
+
 echo ALL TESTS PASSED
 endlocal

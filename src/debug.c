@@ -35,7 +35,7 @@ void DECLSPEC_NORETURN debug_fatal(const char *format,...)
 	va_end(args);
 
 	MessageBox(0,wbuf,L"voidImageViewer",MB_OK|MB_ICONERROR|MB_SYSTEMMODAL);
-	ExitProcess(0);
+	ExitProcess(1);
 }
 
 #ifdef _DEBUG

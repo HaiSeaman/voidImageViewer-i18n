@@ -279,6 +279,11 @@
 
 #include "viv.h"
 #include "left_drag.h"
+#include "filter_logic.h"
+#include "update_check.h"
+#include "file_assoc.h"
+#include <winhttp.h>
+#pragma comment(lib, "winhttp.lib")
 
 enum
 {
@@ -420,6 +425,7 @@ typedef struct _viv_webp_s
 	DWORD frame_count;
 	DWORD last_delay;
 	int orientation;
+	int downscale_shift;
 	
 }_viv_webp_t;
 
@@ -429,7 +435,7 @@ typedef struct _viv_name_mapping_s
 	SHNAMEMAPPING *mappings;
 }_viv_name_mapping_t;
 
-static void _viv_change_language(localization_id_t lang);
+static void _viv_change_language(int lang);
 static void _viv_update_title(void);
 static void _viv_on_size(void);
 static void _viv_fit_window_to_image(void);
@@ -493,11 +499,10 @@ static INT_PTR CALLBACK _viv_options_proc(HWND hwndDlg,UINT uMsg,WPARAM wParam,L
 static INT_PTR CALLBACK _viv_options_general_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lParam);
 static INT_PTR CALLBACK _viv_options_view_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lParam);
 static INT_PTR CALLBACK _viv_options_controls_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lParam);
-static void _viv_install_association_by_extension(const char *association,const char *description,const char *icon_location);
-static void _viv_uninstall_association_by_extension(const char *association);
+static void _viv_install_association_by_extension(const char *association,const char *description,const char *icon_location,int notify);
+static void _viv_uninstall_association_by_extension(const char *association,int notify);
 static int _viv_is_association(const char *association);
-static int _viv_get_registry_string(HKEY hkey,const utf8_t *value,wchar_t *wbuf,int size_in_wchars);
-static int _viv_set_registry_string(HKEY hkey,const utf8_t *value,const wchar_t *wbuf);
+static int _viv_exec_wait_exit_code(const wchar_t *filename,const char *verb,const wchar_t *params,DWORD *out_exit_code);
 static void _viv_check_menus(HMENU hmenu);
 static void _viv_increase_animation_rate(int dec);
 static void _viv_reset_animation_rate(void);
@@ -657,7 +662,7 @@ static int _viv_animation_downscale_shift(DWORD frame_count,int wide,int high);
 static int _viv_clamp_zoom_pos(int zoom_pos);
 static void _viv_open_preload(void);
 static int _viv_safe_copy_data(const void *base,SIZE_T src_size,const void *src,void *dst,SIZE_T dst_size);
-static int _viv_everything_parse_item(const COPYDATASTRUCT *cds,const EVERYTHING_IPC_ITEM2 *item,WIN32_FIND_DATA *fd);
+static int _viv_everything_parse_item(const COPYDATASTRUCT *cds,DWORD request_flags,DWORD numitems,const EVERYTHING_IPC_ITEM2 *item,WIN32_FIND_DATA *fd);
 static int _viv_send_everything_query(const wchar_t *search,DWORD reply_message,DWORD offset,DWORD max_results);
 
 // v3.7
@@ -765,8 +770,10 @@ static BYTE          _viv_hover_did_resize;       // 1 = window was resized to i
 // =============================================================================
 // Three buttons in top-right corner: minimize(-), maximize/restore([]), close(x)
 // A horizontal strip at top acts as draggable caption (replaces system title bar drag).
-#define _VIV_CAP_BTN_W       46    // button width
-#define _VIV_CAP_BTN_H       28    // button height (also caption strip height)
+#pragma comment(lib, "imm32.lib")
+#pragma comment(lib, "msimg32.lib")
+#define _VIV_CAP_BTN_W       ((46 * os_logical_wide) / 96)
+#define _VIV_CAP_BTN_H       ((28 * os_logical_high) / 96)
 #define _VIV_CAP_BTN_COUNT   3     // button count
 #define _VIV_CAP_BTN_NONE    0     // no hover
 #define _VIV_CAP_BTN_MIN     1     // minimize button
@@ -776,6 +783,9 @@ static int  _viv_cap_btn_hover   = _VIV_CAP_BTN_NONE;  // currently hovered butt
 static int  _viv_cap_btn_pressed = _VIV_CAP_BTN_NONE;  // currently pressed button
 static BYTE _viv_cap_btns_enabled = 1;                  // 1=enable custom buttons (disabled in fullscreen)
 static BYTE _viv_cap_nc_tracking = 0;                   // 1=NC mouse-leave tracking active (修复悬停残留)
+static HFONT _viv_cap_hfont = NULL;                     // cached caption font (deleted in _viv_kill)
+static BYTE _viv_com_ok = 0;                            // 1=CoInitializeEx succeeded in main thread
+static BYTE _viv_gdiplus_ok = 0;                        // 1=GdiplusStartup succeeded
 
 static VIV_UINT64 _viv_timer_tick = 0; // the current tick for the current frame.
 static BYTE _viv_is_animation_timer = 0; // animation timer started?
@@ -844,13 +854,14 @@ static _viv_nav_item_t *_viv_nav_item_last = 0;
 static int _viv_nav_item_count = 0;
 static wchar_t *_viv_random = 0; // temp shuffle.
 static DWORD _viv_random_tot_results = 0xffffffff;
+static int _viv_random_retry_count = 0;
 static DWORD _viv_everything_request_flags = 0;
 static BYTE _viv_is_timer_queue_timer = 0;
 static HANDLE _viv_timer_queue_timer_handle;
 // 当前动画定时器的周期（毫秒）。用于判断换帧后周期是否真的变了，
 // 没变就不重建定时器，避免每帧一次多余的系统调用。
 static DWORD _viv_timer_period = 0;
-static BYTE _viv_is_animation_timer_event = 0;
+static volatile LONG _viv_is_animation_timer_event = 0;
 static BYTE _viv_is_animation_paint = 0;
 static BYTE _viv_preload_state = 0; // 0 = loading, 1=complete, 2=failed
 static int _viv_preload_image_wide = 0; // current image width
@@ -992,6 +1003,8 @@ static _viv_command_t _viv_commands[] =
 	{LOCALIZATION_ID_NEVER,MF_STRING|MFT_RADIOCHECK,_VIV_MENU_VIEW_ONTOP,VIV_ID_VIEW_ONTOP_NEVER},
 	{LOCALIZATION_ID_OPTIONS,MF_STRING,_VIV_MENU_VIEW,VIV_ID_VIEW_OPTIONS},
 	{LOCALIZATION_ID_LANGUAGE,MF_POPUP,_VIV_MENU_VIEW,_VIV_MENU_VIEW_LANGUAGE},
+	{LOCALIZATION_ID_LANGUAGE_AUTO,MF_STRING|MFT_RADIOCHECK,_VIV_MENU_VIEW_LANGUAGE,VIV_ID_LANGUAGE_AUTO},
+	{LOCALIZATION_ID_INVALID,MF_SEPARATOR,_VIV_MENU_VIEW_LANGUAGE,0},
 	{LOCALIZATION_ID_LANGUAGE_ENGLISH,MF_STRING|MFT_RADIOCHECK,_VIV_MENU_VIEW_LANGUAGE,VIV_ID_LANGUAGE_ENGLISH},
 	{LOCALIZATION_ID_LANGUAGE_CHINESE_SIMPLIFIED,MF_STRING|MFT_RADIOCHECK,_VIV_MENU_VIEW_LANGUAGE,VIV_ID_LANGUAGE_CHINESE_SIMPLIFIED},
 	{LOCALIZATION_ID_LANGUAGE_JAPANESE,MF_STRING|MFT_RADIOCHECK,_VIV_MENU_VIEW_LANGUAGE,VIV_ID_LANGUAGE_JAPANESE},
@@ -1162,13 +1175,14 @@ _viv_default_key_t _viv_default_keys[] =
 	{VIV_ID_NAV_HOME,VK_HOME},
 	{VIV_ID_NAV_END,VK_END},
 	{VIV_ID_NAV_JUMPTO,'J'},
-	{VIV_ID_NAV_FILTER,CONFIG_KEYFLAG_ALT | 'F'},
+	{VIV_ID_NAV_FILTER,CONFIG_KEYFLAG_CTRL | 'F'},
 	{VIV_ID_HELP_HELP,VK_F1},
 	{VIV_ID_HELP_ABOUT,CONFIG_KEYFLAG_CTRL | VK_F1},
 };
 
 #define _VIV_DEFAULT_KEY_COUNT (sizeof(_viv_default_keys) / sizeof(_viv_default_key_t))
 
+// 精简右键一级常用项：其余分类功能统一由下方追加的子菜单提供，避免 25+ 项重复。
 WORD _viv_context_menu_items[] = 
 {
 	VIV_ID_NAV_NEXT,
@@ -1176,80 +1190,13 @@ WORD _viv_context_menu_items[] =
 	0,
 	VIV_ID_VIEW_FULLSCREEN,
 	VIV_ID_SLIDESHOW_PAUSE,
-	_VIV_MENU_SLIDESHOW_RATE,
-	VIV_ID_SLIDESHOW_RATE_DEC,
-	VIV_ID_SLIDESHOW_RATE_INC,
 	0,
-	VIV_ID_SLIDESHOW_RATE_250,
-	VIV_ID_SLIDESHOW_RATE_500,
-	VIV_ID_SLIDESHOW_RATE_1000,
-	VIV_ID_SLIDESHOW_RATE_2000,
-	VIV_ID_SLIDESHOW_RATE_3000,
-	VIV_ID_SLIDESHOW_RATE_4000,
-	VIV_ID_SLIDESHOW_RATE_5000,
-	VIV_ID_SLIDESHOW_RATE_6000,
-	VIV_ID_SLIDESHOW_RATE_7000,
-	VIV_ID_SLIDESHOW_RATE_8000,
-	VIV_ID_SLIDESHOW_RATE_9000,
-	VIV_ID_SLIDESHOW_RATE_10000,
-	VIV_ID_SLIDESHOW_RATE_20000,
-	VIV_ID_SLIDESHOW_RATE_30000,
-	VIV_ID_SLIDESHOW_RATE_40000,
-	VIV_ID_SLIDESHOW_RATE_50000,
-	VIV_ID_SLIDESHOW_RATE_60000,
-	VIV_ID_SLIDESHOW_RATE_CUSTOM,
-	VIV_ID_SLIDESHOW_RATE_ANIMATION_DURATION,
-	_VIV_MENU_SLIDESHOW_RATE,
+	VIV_ID_VIEW_IMAGE_INFO,
+	VIV_ID_NAV_FILTER,
 	0,
 	VIV_ID_VIEW_MENU,
 	VIV_ID_VIEW_STATUS,
 	VIV_ID_VIEW_CONTROLS,
-	0,
-//	VIV_ID_VIEW_SLIDESHOW,
-	0,
-	_VIV_MENU_NAVIGATE_SORT,
-	VIV_ID_NAV_SORT_NAME,
-	VIV_ID_NAV_SORT_FULL_PATH,
-	VIV_ID_NAV_SORT_SIZE,
-	VIV_ID_NAV_SORT_DATE_MODIFIED,
-	VIV_ID_NAV_SORT_DATE_CREATED,
-	0,
-	VIV_ID_NAV_SORT_ASCENDING,
-	VIV_ID_NAV_SORT_DESCENDING,
-	_VIV_MENU_NAVIGATE_SORT,
-	0,
-	VIV_ID_FILE_OPEN_FILE_LOCATION,
-	VIV_ID_FILE_SET_DESKTOP_WALLPAPER,
-	VIV_ID_FILE_EDIT,
-	VIV_ID_FILE_PRINT,
-	VIV_ID_FILE_PREVIEW,
-	0,
-	VIV_ID_EDIT_ROTATE_90,
-	VIV_ID_EDIT_ROTATE_270,
-	0,
-	VIV_ID_EDIT_CUT,
-	VIV_ID_EDIT_COPY,
-	VIV_ID_EDIT_COPY_IMAGE,
-	0,
-	VIV_ID_FILE_DELETE,
-	VIV_ID_FILE_RENAME,
-	0,
-	VIV_ID_FILE_PROPERTIES,
-	_VIV_MENU_VIEW_LANGUAGE,
-	VIV_ID_LANGUAGE_ENGLISH,
-	VIV_ID_LANGUAGE_CHINESE_SIMPLIFIED,
-	VIV_ID_LANGUAGE_JAPANESE,
-	VIV_ID_LANGUAGE_KOREAN,
-	VIV_ID_LANGUAGE_FRENCH,
-	VIV_ID_LANGUAGE_GERMAN,
-	VIV_ID_LANGUAGE_SPANISH,
-	VIV_ID_LANGUAGE_PORTUGUESE,
-	VIV_ID_LANGUAGE_ITALIAN,
-	VIV_ID_LANGUAGE_ARABIC,
-	_VIV_MENU_VIEW_LANGUAGE,
-	VIV_ID_VIEW_OPTIONS,
-	0,
-	VIV_ID_FILE_EXIT,
 };
 
 #define _VIV_CONEXT_MENU_ITEM_COUNT	(sizeof(_viv_context_menu_items) / sizeof(WORD))
@@ -1324,7 +1271,7 @@ const WORD _viv_association_dlg_item_id[] =
 	IDC_WEBP,
 };
 
-#define _VIV_ASSOCIATION_COUNT	(sizeof(_viv_association_extensions) / sizeof(const wchar_t *))
+#define _VIV_ASSOCIATION_COUNT	(sizeof(_viv_association_extensions) / sizeof(_viv_association_extensions[0]))
 
 #ifdef VERSION_X86
 
@@ -1353,7 +1300,7 @@ HMODULE LoadUnicowsProc(void)
 
 #endif
 
-static void _viv_change_language(localization_id_t lang)
+static void _viv_change_language(int lang)
 {
 	HMENU new_hmenu;
 
@@ -1440,6 +1387,13 @@ static void _viv_update_title(void)
 	string_cat_utf8(window_title,localization_get_string(LOCALIZATION_ID_APP_NAME));
 	
 	SetWindowTextW(_viv_hwnd,window_title);
+	{
+		RECT band;
+		if (_viv_cap_get_overlay_band(&band))
+		{
+			InvalidateRect(_viv_hwnd,&band,FALSE);
+		}
+	}
 }
 
 static void _viv_mipmap_free(_viv_mipmap_t *mipmap)
@@ -1460,6 +1414,7 @@ static void _viv_mipmap_free(_viv_mipmap_t *mipmap)
 // _viv_process_pending_clear should be called after the new frame is shown.
 static void _viv_clear(void)
 {
+	_viv_process_pending_clear();
 	_viv_pending_clear_frames = _viv_frames;
 	_viv_pending_clear_frame_loaded_count = _viv_frame_loaded_count;
 	_viv_frames = NULL;
@@ -1602,14 +1557,18 @@ debug_printf("open filename: %S\n",full_path_and_filename);
 		
 			for(;;)
 			{
-				string_path_combine(full_path_and_filename,path,fd.cFileName);
-					
 				if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
 				{
-					_viv_playlist_add_path(full_path_and_filename);
+					// 跳过 "." 与 ".."，防止通配符遍历父目录或全盘。
+					if ((string_compare_ascii(fd.cFileName,".") != 0) && (string_compare_ascii(fd.cFileName,"..") != 0))
+					{
+						string_path_combine(full_path_and_filename,path,fd.cFileName);
+						_viv_playlist_add_path(full_path_and_filename);
+					}
 				}
 				else
 				{
+					string_path_combine(full_path_and_filename,path,fd.cFileName);
 					string_copy_with_bufsize(fd.cFileName,MAX_PATH,full_path_and_filename);
 					_viv_playlist_add(&fd);
 				}
@@ -1703,7 +1662,16 @@ debug_printf("CURRENTLY LOADING %S preload %d\n",_viv_load_image_filename,_viv_l
 	if ((!is_preload) && (_viv_load_image_thread) && (_viv_load_image_filename) && (string_compare(_viv_load_image_filename,fd->cFileName) == 0))
 	{
 		debug_printf("already loading...\n");
-		// already loading this one..
+		// 切回正在加载的文件时，撤销排队项与终止标记并恢复标题。
+		if (_viv_load_image_next_fd)
+		{
+			mem_free(_viv_load_image_next_fd);
+			_viv_load_image_next_fd = NULL;
+		}
+		_viv_load_image_allow_draw = 1;
+		InterlockedExchange((volatile LONG *)&_viv_load_image_terminate,0);
+		os_copy_memory(_viv_current_fd,fd,sizeof(WIN32_FIND_DATA));
+		_viv_update_title();
 		return;
 	}
 	
@@ -1767,11 +1735,28 @@ debug_printf("LOAD %S is_preload %d\n",_viv_load_image_filename,is_preload);
 		_viv_load_image_thread = CreateThread(NULL,0,_viv_load_image_thread_proc,0,0,&thread_id);
 		if (!_viv_load_image_thread)
 		{
-			// thread creation failed: report the load failure so the UI does
-			// not wait forever for a reply that will never arrive.
+			// 线程创建失败：同步清理，避免向共享队列投递无主 FAILED 回复误杀后续加载。
 			debug_printf("CreateThread failed %u\n",GetLastError());
 			InterlockedExchange((volatile LONG *)&_viv_load_image_terminate,0);
-			_viv_reply_add(_VIV_REPLY_LOAD_IMAGE_FAILED,0,0);
+			if (_viv_load_image_filename)
+			{
+				mem_free(_viv_load_image_filename);
+				_viv_load_image_filename = 0;
+			}
+			if (is_preload)
+			{
+				_viv_load_is_preload = 0;
+				_viv_preload_state = 2;
+				_viv_preload_fd->cFileName[0] = 0;
+			}
+			else
+			{
+				_viv_load_failed = 1;
+				_viv_clear();
+				_viv_start_first_frame();
+				_viv_process_pending_clear();
+			}
+			_viv_toolbar_update_buttons();
 		}
 
 		_viv_status_update();
@@ -1797,9 +1782,14 @@ static void _viv_on_size(void)
 		wide = rect.right - rect.left;
 		high = rect.bottom - rect.top;
 
+		if (_viv_transition_active)
+		{
+			_viv_transition_abort();
+		}
+
 		if (!IsIconic(_viv_hwnd))
 		{
-			if (!_viv_is_fullscreen)
+			if ((!_viv_is_fullscreen) && (!_viv_is_hover_hide))
 			{
 				int is_maximized;
 				
@@ -1831,10 +1821,13 @@ static void _viv_on_size(void)
 		if (_viv_toolbar_hwnd)
 		{
 			int toolbar_wide;
+			int rebar_y;
 			
 			toolbar_wide = _viv_toolbar_get_wide();
+			rebar_y = high - _viv_get_controls_high();
+			if (rebar_y < 0) rebar_y = 0;
 			
-			SetWindowPos(_viv_rebar_hwnd,0,0,high - _viv_get_controls_high(),wide,_viv_get_controls_high(),SWP_NOZORDER|SWP_NOACTIVATE);
+			SetWindowPos(_viv_rebar_hwnd,0,0,rebar_y,wide,_viv_get_controls_high(),SWP_NOZORDER|SWP_NOACTIVATE);
 			SetWindowPos(_viv_toolbar_hwnd,0,(wide / 2) - (toolbar_wide /2),6,toolbar_wide,_viv_get_controls_high() - 6,SWP_NOZORDER|SWP_NOACTIVATE);
 			
 			high -= _viv_get_controls_high();
@@ -2156,7 +2149,7 @@ static void _viv_command_with_is_key_repeat(int command_id,int is_key_repeat)
 				_viv_animation_play = 0;
 			}
 
-			if (_viv_frame_count > 1)
+			if ((_viv_frame_count > 1) && (_viv_frame_loaded_count > 0))
 			{
 				_viv_frame_position = _viv_frame_loaded_count - 1;
 				_viv_animation_timer_tick_start = os_get_tick_count();
@@ -2352,6 +2345,8 @@ static void _viv_command_with_is_key_repeat(int command_id,int is_key_repeat)
 				
 				rect.left = 0;
 				rect.top = 0;
+				rect.right = 0;
+				rect.bottom = 0;
 				
 				switch(command_id)
 				{
@@ -2408,6 +2403,24 @@ debug_printf("%d %d | %d %d %d %d\n",midx,midy,rect.left,rect.top,rect.right,rec
 				if (high > monitor_rect.bottom - monitor_rect.top)
 				{
 					high = monitor_rect.bottom - monitor_rect.top;
+				}
+				
+				// 同步钳制客户区目标宽高，避免后续误判过小把窗口撑出屏幕。
+				{
+					RECT frame_rect;
+					int max_client_wide;
+					int max_client_high;
+					frame_rect.left = 0;
+					frame_rect.top = 0;
+					frame_rect.right = 0;
+					frame_rect.bottom = 0;
+					AdjustWindowRect(&frame_rect,GetWindowStyle(_viv_hwnd),GetMenu(_viv_hwnd) ? TRUE : FALSE);
+					max_client_wide = wide - (frame_rect.right - frame_rect.left);
+					max_client_high = high - (frame_rect.bottom - frame_rect.top);
+					if (max_client_wide < 0) max_client_wide = 0;
+					if (max_client_high < 0) max_client_high = 0;
+					if (client_wide > max_client_wide) client_wide = max_client_wide;
+					if (client_high > max_client_high) client_high = max_client_high;
 				}
 				
 				rect.left = midx - (wide / 2);
@@ -2558,7 +2571,7 @@ debug_printf("SWP %d %d %d %d\n",rect.left,rect.top,rect.right - rect.left,rect.
 			break;
 			
 		case VIV_ID_VIEW_ONTOP_ALWAYS:
-			config_ontop = !config_ontop;
+			config_ontop = (config_ontop == 1) ? 0 : 1;
 			_viv_update_ontop();
 			break;
 						
@@ -2576,6 +2589,9 @@ debug_printf("SWP %d %d %d %d\n",rect.left,rect.top,rect.right - rect.left,rect.
 			_viv_options();
 			break;
 
+		case VIV_ID_LANGUAGE_AUTO:
+			_viv_change_language(-1);
+			break;
 		case VIV_ID_LANGUAGE_ENGLISH:
 			_viv_change_language(LOCALIZATION_LANGUAGE_ENGLISH);
 			break;
@@ -2888,7 +2904,28 @@ debug_printf("SWP %d %d %d %d\n",rect.left,rect.top,rect.right - rect.left,rect.
 					shfileop.pTo = tobuf;
 					shfileop.fFlags = FOF_ALLOWUNDO;
 					
-					SHFileOperation(&shfileop);
+					if ((SHFileOperation(&shfileop) == 0) && (!shfileop.fAnyOperationsAborted) && (command_id == VIV_ID_EDIT_MOVE_TO))
+					{
+						wchar_t old_path[STRING_SIZE];
+						string_copy(old_path,_viv_current_fd->cFileName);
+						string_copy_with_bufsize(_viv_current_fd->cFileName,MAX_PATH,tobuf);
+						if (_viv_frame_fd)
+						{
+							string_copy_with_bufsize(_viv_frame_fd->cFileName,MAX_PATH,tobuf);
+						}
+						_viv_playlist_rename(old_path,tobuf);
+						if (config_favorite_contains(old_path))
+						{
+							config_favorite_remove(old_path);
+							config_favorite_add(tobuf);
+							_viv_populate_favorites_menu();
+						}
+						config_recent_remove(old_path);
+						config_recent_add(tobuf);
+						_viv_populate_recent_menu();
+						_viv_update_title();
+						_viv_info_refresh();
+					}
 				}
 			}
 				
@@ -2983,7 +3020,7 @@ static LRESULT CALLBACK _viv_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lParam
 						if (cap_btn == _VIV_CAP_BTN_MIN)   return HTMINBUTTON;
 					}
 
-					if (!config_show_thickframe)
+					if ((!config_show_thickframe) && (!_viv_is_window_maximized(hwnd)))
 					{
 						int x;
 						int y;
@@ -3072,7 +3109,10 @@ static LRESULT CALLBACK _viv_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lParam
 			{
 				if (wParam == HTCLOSE || wParam == HTMAXBUTTON || wParam == HTMINBUTTON)
 				{
-					_viv_cap_btn_pressed = _viv_cap_btn_hover;
+					int btn = (wParam == HTCLOSE) ? _VIV_CAP_BTN_CLOSE :
+					          (wParam == HTMAXBUTTON) ? _VIV_CAP_BTN_MAX : _VIV_CAP_BTN_MIN;
+					_viv_cap_btn_pressed = btn;
+					_viv_cap_btn_hover = btn;
 					_viv_cap_invalidate();
 					return 0;
 				}
@@ -3349,6 +3389,8 @@ static LRESULT CALLBACK _viv_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lParam
 							
 							if (_viv_load_image_thread)
 							{
+								// 等待后台线程退出后再关闭句柄与释放共享路径，防 UAF。
+								WaitForSingleObject(_viv_load_image_thread,5000);
 								CloseHandle(_viv_load_image_thread);
 								
 								_viv_load_image_thread = 0;
@@ -3429,51 +3471,63 @@ debug_printf("NEXT AFTER LOAD %S\n",fd->cFileName);
 								
 								_viv_load_frame_count = 1;
 								
-								if (_viv_load_is_preload)
 								{
-									_viv_clear_preload_frames();
-									
-									_viv_preload_image_wide = first_frame->wide;
-									_viv_preload_image_high = first_frame->high;
-									_viv_preload_frame_count = first_frame->frame_count;
+									SIZE_T alloc_bytes;
+									if ((first_frame->frame_count == 0) || (first_frame->frame_count > (UINT)INT_MAX) ||
+										((alloc_bytes = safe_size_mul(sizeof(_viv_frame_t),first_frame->frame_count)) == SIZE_MAX))
+									{
+										if (first_frame->frame.hbitmap) DeleteObject(first_frame->frame.hbitmap);
+										if (first_frame->frame.mipmap) _viv_mipmap_free(first_frame->frame.mipmap);
+										first_frame->frame.hbitmap = 0;
+										first_frame->frame.mipmap = NULL;
+									}
+									else
+									if (_viv_load_is_preload)
+									{
+										_viv_clear_preload_frames();
+										
+										_viv_preload_image_wide = first_frame->wide;
+										_viv_preload_image_high = first_frame->high;
+										_viv_preload_frame_count = (int)first_frame->frame_count;
 
-									// allocate hbitmaps.
-									_viv_preload_frames = (_viv_frame_t *)mem_alloc(sizeof(_viv_frame_t) * _viv_preload_frame_count);
-									_viv_preload_frames[0].hbitmap = first_frame->frame.hbitmap;
-									_viv_preload_frames[0].mipmap = first_frame->frame.mipmap;
-									_viv_preload_frames[0].delay = first_frame->frame.delay;
+										// allocate hbitmaps.
+										_viv_preload_frames = (_viv_frame_t *)mem_alloc(alloc_bytes);
+										_viv_preload_frames[0].hbitmap = first_frame->frame.hbitmap;
+										_viv_preload_frames[0].mipmap = first_frame->frame.mipmap;
+										_viv_preload_frames[0].delay = first_frame->frame.delay;
 
-									first_frame->frame.hbitmap = 0;
-									first_frame->frame.mipmap = NULL;
-									_viv_preload_frame_loaded_count = 1;
-									
-									_viv_status_update();
-								}
-								else
-								{
-									// copy the image, not the filename.
-									viv_copy_current_image_to_last_image();
+										first_frame->frame.hbitmap = 0;
+										first_frame->frame.mipmap = NULL;
+										_viv_preload_frame_loaded_count = 1;
+										
+										_viv_status_update();
+									}
+									else
+									{
+										// copy the image, not the filename.
+										viv_copy_current_image_to_last_image();
 
-									_viv_clear();
+										_viv_clear();
 
-									_viv_image_wide = first_frame->wide;
-									_viv_image_high = first_frame->high;
-									_viv_frame_count = first_frame->frame_count;
+										_viv_image_wide = first_frame->wide;
+										_viv_image_high = first_frame->high;
+										_viv_frame_count = (int)first_frame->frame_count;
 
-									// allocate hbitmaps.
-									_viv_frames = mem_alloc(sizeof(_viv_frame_t) * _viv_frame_count);
-									_viv_frames[0].hbitmap = first_frame->frame.hbitmap;
-									_viv_frames[0].mipmap = first_frame->frame.mipmap;
-									_viv_frames[0].delay = first_frame->frame.delay;
-									os_copy_memory(_viv_frame_fd,_viv_load_fd,sizeof(WIN32_FIND_DATA));
+										// allocate hbitmaps.
+										_viv_frames = mem_alloc(alloc_bytes);
+										_viv_frames[0].hbitmap = first_frame->frame.hbitmap;
+										_viv_frames[0].mipmap = first_frame->frame.mipmap;
+										_viv_frames[0].delay = first_frame->frame.delay;
+										os_copy_memory(_viv_frame_fd,_viv_load_fd,sizeof(WIN32_FIND_DATA));
 
-									first_frame->frame.hbitmap = 0;
-									first_frame->frame.mipmap = NULL;
-									_viv_frame_loaded_count = 1;
-									
-									_viv_start_first_frame();
-									
-									_viv_process_pending_clear();
+										first_frame->frame.hbitmap = 0;
+										first_frame->frame.mipmap = NULL;
+										_viv_frame_loaded_count = 1;
+										
+										_viv_start_first_frame();
+										
+										_viv_process_pending_clear();
+									}
 								}
 							}
 						}
@@ -3519,8 +3573,8 @@ debug_printf("NEXT AFTER LOAD %S\n",fd->cFileName);
 								
 								if (_viv_load_is_preload)
 								{
-									// we could have been cleared.
-									if (_viv_preload_frames)
+									// 补上上界检查，防止异常/过期回复越界写 _viv_preload_frames。
+									if ((_viv_preload_frames) && (_viv_preload_frame_loaded_count < _viv_preload_frame_count))
 									{
 										_viv_preload_frames[_viv_preload_frame_loaded_count].hbitmap = additional_frame->hbitmap;
 										_viv_preload_frames[_viv_preload_frame_loaded_count].mipmap = additional_frame->mipmap;
@@ -3559,6 +3613,17 @@ debug_printf("NEXT AFTER LOAD %S\n",fd->cFileName);
 											}
 										}
 									}
+								}
+
+								if (additional_frame->hbitmap)
+								{
+									DeleteObject(additional_frame->hbitmap);
+									additional_frame->hbitmap = NULL;
+								}
+								if (additional_frame->mipmap)
+								{
+									_viv_mipmap_free(additional_frame->mipmap);
+									additional_frame->mipmap = NULL;
 								}
 
 								_viv_load_frame_count++;
@@ -3649,7 +3714,8 @@ debug_printf("NEXT AFTER LOAD %S\n",fd->cFileName);
 						duration_tr = config_transition_duration;
 						if (duration_tr < 50) duration_tr = 50;
 						if (duration_tr > 2000) duration_tr = 2000;
-						elapsed_tr = os_get_tick_count() - _viv_transition_start_tick;
+						// 使用毫秒计差，修复 QPC tick 与毫秒混比导致瞬断。
+						elapsed_tr = os_get_tick_ms() - _viv_transition_start_tick;
 						if (elapsed_tr >= (VIV_UINT64)duration_tr)
 						{
 							_viv_transition_end();
@@ -3666,7 +3732,7 @@ debug_printf("NEXT AFTER LOAD %S\n",fd->cFileName);
 				// within the window's outer rect (which includes the menu bar,
 				// title bar and borders when the UI is visible). Only hide the
 				// UI when the cursor truly leaves the entire window.
-				if (config_hover_show_ui && !_viv_is_fullscreen && _viv_modal_dialog_count == 0)
+				if (config_hover_show_ui && !_viv_is_fullscreen && _viv_modal_dialog_count == 0 && _viv_doing == _VIV_DOING_NOTHING)
 				{
 					POINT pt;
 					RECT wr;
@@ -3811,7 +3877,7 @@ debug_printf("NEXT AFTER LOAD %S\n",fd->cFileName);
 						}
 					}
 					
-					_viv_is_animation_timer_event = 0;
+					InterlockedExchange(&_viv_is_animation_timer_event,0);
 
 					break;
 				}
@@ -3871,6 +3937,11 @@ debug_printf("NEXT AFTER LOAD %S\n",fd->cFileName);
 		case WM_RBUTTONDOWN:
 		case WM_RBUTTONDBLCLK:
 
+			if (GetKeyState(VK_SHIFT) < 0)
+			{
+				break;
+			}
+
 			switch(config_right_click_action)
 			{
 				case 1:
@@ -3885,6 +3956,11 @@ debug_printf("NEXT AFTER LOAD %S\n",fd->cFileName);
 			break;		
 			
 		case WM_RBUTTONUP:
+
+			if (GetKeyState(VK_SHIFT) < 0)
+			{
+				break;
+			}
 
 			switch(config_right_click_action)
 			{
@@ -3996,9 +4072,11 @@ debug_printf("NEXT AFTER LOAD %S\n",fd->cFileName);
 									if (_viv_key_list->start[key_command_index])
 									{
 										_viv_get_key_text(key_text,_viv_key_list->start[key_command_index]->key);
-										
-										string_cat_utf8(text_wbuf,(const utf8_t *)"\t");
-										string_cat(text_wbuf,key_text);
+										if (*key_text)
+										{
+											string_cat_utf8(text_wbuf,(const utf8_t *)"\t");
+											string_cat(text_wbuf,key_text);
+										}
 									}
 								}
 									
@@ -4218,7 +4296,13 @@ debug_printf("NEXT AFTER LOAD %S\n",fd->cFileName);
 			{
 				_viv_cap_nc_tracking = 0;
 			}
-			if (_viv_cap_btn_hover != _VIV_CAP_BTN_NONE && !_viv_cap_btn_pressed)
+			if ((_viv_cap_btn_pressed != _VIV_CAP_BTN_NONE) && !(wParam & MK_LBUTTON))
+			{
+				_viv_cap_btn_pressed = _VIV_CAP_BTN_NONE;
+				_viv_cap_btn_hover = _VIV_CAP_BTN_NONE;
+				_viv_cap_invalidate();
+			}
+			else if (_viv_cap_btn_hover != _VIV_CAP_BTN_NONE && !_viv_cap_btn_pressed)
 			{
 				_viv_cap_btn_hover = _VIV_CAP_BTN_NONE;
 				_viv_cap_invalidate();
@@ -4343,6 +4427,11 @@ debug_printf("NEXT AFTER LOAD %S\n",fd->cFileName);
 
 					SetForegroundWindow(hwnd);
 					
+					if ((!cds->lpData) || (cds->cbData < sizeof(DWORD)))
+					{
+						break;
+					}
+					
 					p = (char *)cds->lpData;
 					e = p + cds->cbData;
 					
@@ -4397,6 +4486,7 @@ debug_printf("NEXT AFTER LOAD %S\n",fd->cFileName);
 					
 					if (list->numitems)
 					{
+						_viv_random_retry_count = 0;
 						if (items[0].flags & EVERYTHING_IPC_FOLDER)
 						{
 							// add this folder ?
@@ -4408,7 +4498,7 @@ debug_printf("NEXT AFTER LOAD %S\n",fd->cFileName);
 
 							// parse the single random result (trust-boundary
 							// checks live in _viv_everything_parse_item).
-							if (_viv_everything_parse_item(cds,&items[0],&fd))
+							if (_viv_everything_parse_item(cds,list->request_flags,list->numitems,&items[0],&fd))
 							{
 								_viv_open(&fd,0);
 							}
@@ -4417,10 +4507,17 @@ debug_printf("NEXT AFTER LOAD %S\n",fd->cFileName);
 					else
 					if (list->totitems)
 					{
-						// our random index was too high, try again.
-						_viv_random_tot_results = list->totitems;
-
-						PostMessage(hwnd,_VIV_WM_RETRY_RANDOM_EVERYTHING_SEARCH,0,0);
+						// 限制重试次数，避免异常回复引发无限消息循环。
+						if (_viv_random_retry_count < 5)
+						{
+							_viv_random_retry_count++;
+							_viv_random_tot_results = list->totitems;
+							PostMessage(hwnd,_VIV_WM_RETRY_RANDOM_EVERYTHING_SEARCH,0,0);
+						}
+						else
+						{
+							_viv_random_retry_count = 0;
+						}
 					}
 
 					break;
@@ -4484,7 +4581,7 @@ debug_printf("NEXT AFTER LOAD %S\n",fd->cFileName);
 						{
 							// parse this result (trust-boundary checks live in
 							// _viv_everything_parse_item).
-							if (_viv_everything_parse_item(cds,&items[i],&fd))
+							if (_viv_everything_parse_item(cds,list->request_flags,list->numitems,&items[i],&fd))
 							{
 								_viv_playlist_add(&fd);
 							}
@@ -4509,7 +4606,8 @@ debug_printf("NEXT AFTER LOAD %S\n",fd->cFileName);
 		
 		case WM_SYSCOMMAND:	
 			
-			switch(wParam)
+			// Win32 规范要求屏蔽低 4 位保留标志。
+			switch(wParam & 0xFFF0)
 			{
 				case SC_MONITORPOWER:
 				case SC_SCREENSAVE:
@@ -4634,7 +4732,7 @@ debug_printf("NEXT AFTER LOAD %S\n",fd->cFileName);
 				{
 					if (!IsMaximized(hwnd))
 					{
-						if (!_viv_is_fullscreen)
+						if ((!_viv_is_fullscreen) && (!_viv_is_hover_hide))
 						{
 							RECT rect;
 							
@@ -4792,7 +4890,7 @@ debug_printf("NEXT AFTER LOAD %S\n",fd->cFileName);
 				}
 
 //debug_printf("WM_PAINT\n")			;
-				if ((wide) && (high))
+				if ((wide > 0) && (high > 0))
 				{
 					int rx;
 					int ry;
@@ -4885,6 +4983,7 @@ debug_printf("PAINT %d %d %d\n",_viv_frame_position,rw,rh);
 											{
 												is_halftone = 1;
 												last_stretch_mode = SetStretchBltMode(ps.hdc,HALFTONE);
+												SetBrushOrgEx(ps.hdc,-rx,-ry,NULL);
 											}
 											else
 											{
@@ -5123,12 +5222,25 @@ debug_printf("PAINT %d %d %d\n",_viv_frame_position,rw,rh);
 				// 全屏模式有自己的覆盖逻辑，不在这里处理。
 				if (!_viv_is_fullscreen)
 				{
-					RECT work_area;
-					SystemParametersInfo(SPI_GETWORKAREA, 0, &work_area, 0);
-					mmi->ptMaxSize.x = work_area.right - work_area.left;
-					mmi->ptMaxSize.y = work_area.bottom - work_area.top;
-					mmi->ptMaxPosition.x = work_area.left;
-					mmi->ptMaxPosition.y = work_area.top;
+					HMONITOR hmon = MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST);
+					MONITORINFO mi;
+					mi.cbSize = sizeof(mi);
+					if (hmon && GetMonitorInfo(hmon,&mi))
+					{
+						mmi->ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+						mmi->ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+						mmi->ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+						mmi->ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+					}
+					else
+					{
+						RECT work_area;
+						SystemParametersInfo(SPI_GETWORKAREA, 0, &work_area, 0);
+						mmi->ptMaxSize.x = work_area.right - work_area.left;
+						mmi->ptMaxSize.y = work_area.bottom - work_area.top;
+						mmi->ptMaxPosition.x = work_area.left;
+						mmi->ptMaxPosition.y = work_area.top;
+					}
 				}
 			}
 
@@ -5204,8 +5316,17 @@ static int _viv_process_install_command_line_options(wchar_t *cl)
 			
 			if (string_icompare_lowercase_ascii(bufstart,"install") == 0)
 			{
-				p = string_get_word(p,install_path,STRING_SIZE);
-				p = string_skip_ws(p);				
+				// 下一词若是另一个未加引号的开关，不要误吞作路径。
+				if ((*p) && (*p != '/') && (*p != '-'))
+				{
+					wchar_t rel_path[STRING_SIZE];
+					p = string_get_word(p,rel_path,STRING_SIZE);
+					p = string_skip_ws(p);
+					if (rel_path[0] && !GetFullPathNameW(rel_path,STRING_SIZE,install_path,NULL))
+					{
+						string_copy(install_path,rel_path);
+					}
+				}
 
 				uninstall_path[0] = 0;
 
@@ -5214,16 +5335,27 @@ static int _viv_process_install_command_line_options(wchar_t *cl)
 			else
 			if (string_icompare_lowercase_ascii(bufstart,"install-options") == 0)
 			{
-				p = string_get_word(p,install_options,STRING_SIZE);
-				p = string_skip_ws(p);				
+				if (*p)
+				{
+					p = string_get_word(p,install_options,STRING_SIZE);
+					p = string_skip_ws(p);
+				}
 
 				is_admin_install = 1;
 			}
 			else
 			if (string_icompare_lowercase_ascii(bufstart,"uninstall") == 0)
 			{
-				p = string_get_word(p,uninstall_path,STRING_SIZE);
-				p = string_skip_ws(p);			
+				if ((*p) && (*p != '/') && (*p != '-'))
+				{
+					wchar_t rel_path[STRING_SIZE];
+					p = string_get_word(p,rel_path,STRING_SIZE);
+					p = string_skip_ws(p);
+					if (rel_path[0] && !GetFullPathNameW(rel_path,STRING_SIZE,uninstall_path,NULL))
+					{
+						string_copy(uninstall_path,rel_path);
+					}
+				}
 				
 				// no uninstall path?
 				if (!uninstall_path[0])	
@@ -5307,8 +5439,8 @@ static int _viv_process_install_command_line_options(wchar_t *cl)
 	
 	// debug_printf("isrunas %d install_flags %u uninstall_flags %u\n",is_runas,install_flags,uninstall_flags);
 
-	// do associationas as standard user
-	if (!is_runas)
+	// do associations as standard user (for /uninstall wait until UAC succeeds).
+	if ((!is_runas) && (!uninstall_path[0]))
 	{
 		if (install_flags)
 		{
@@ -5328,20 +5460,36 @@ static int _viv_process_install_command_line_options(wchar_t *cl)
 			if (!is_runas)
 			{
 				wchar_t exe_filename[STRING_SIZE];
-				wchar_t params[STRING_SIZE];
-				wchar_t cwd[STRING_SIZE];
+				wchar_t *params;
+				size_t params_chars;
+				DWORD child_exit = 1;
+				int exec_ok;
 				
 				_viv_get_exe_filename(exe_filename);
-				GetCurrentDirectory(STRING_SIZE,cwd);
+				params_chars = string_get_length(cl_start) + 16;
+				params = (wchar_t *)mem_alloc(params_chars * sizeof(wchar_t));
+				string_copy_with_bufsize(params,params_chars,L"/isrunas ");
+				{
+					size_t prefix_len = string_get_length(params);
+					string_copy_with_bufsize(params + prefix_len,params_chars - prefix_len,cl_start);
+				}
 				
-				string_copy_utf8_string(params,(const utf8_t *)"/isrunas ");
-				string_cat(params,cl_start);
+				exec_ok = _viv_exec_wait_exit_code(exe_filename,"runas",params,&child_exit);
+				mem_free(params);
+
+				if (exec_ok && (child_exit == 0) && uninstall_path[0] && uninstall_flags)
+				{
+					_viv_uninstall_association(uninstall_flags);
+				}
 				
-				os_shell_execute(0,exe_filename,1,"runas",params);
-				
-				return 1;
+				return (exec_ok && (child_exit == 0)) ? 1 : 2;
 			}
 		}
+	}
+
+	if ((!is_runas) && (uninstall_path[0]) && (uninstall_flags))
+	{
+		_viv_uninstall_association(uninstall_flags);
 	}
 	
 	if (appdata > 0)
@@ -5386,6 +5534,12 @@ static int _viv_process_install_command_line_options(wchar_t *cl)
 		_viv_install_copy_file(install_path,temp_path,(const utf8_t *)"voidImageViewer.exe",1);
 		_viv_install_copy_file(install_path,temp_path,(const utf8_t *)"Uninstall.exe",0);
 		_viv_install_copy_file(install_path,temp_path,(const utf8_t *)"Changes.txt",0);
+
+		{
+			wchar_t ver_wbuf[64];
+			string_printf(ver_wbuf,"%d.%d",VERSION_MAJOR,VERSION_MINOR);
+			viv_assoc_register_uninstall(install_path,ver_wbuf);
+		}
 		
 		if (install_options[0])
 		{
@@ -5444,10 +5598,14 @@ static int _viv_process_install_command_line_options(wchar_t *cl)
 				if (sanitized[0])
 				{
 					wchar_t new_exe_filename_wbuf[STRING_SIZE];
+					DWORD child_exit = 1;
 
 					string_path_combine_utf8(new_exe_filename_wbuf,install_path,(const utf8_t *)"voidImageViewer.exe");
 
-					os_shell_execute(0,new_exe_filename_wbuf,1,NULL,sanitized);
+					if (!_viv_exec_wait_exit_code(new_exe_filename_wbuf,NULL,sanitized,&child_exit) || (child_exit != 0))
+					{
+						return 2;
+					}
 				}
 			}
 		}
@@ -5456,6 +5614,14 @@ static int _viv_process_install_command_line_options(wchar_t *cl)
 	if (uninstall_path[0])
 	{
 		wchar_t path[STRING_SIZE];
+		wchar_t check_exe[STRING_SIZE];
+
+		string_path_combine_utf8(check_exe,uninstall_path,(const utf8_t *)"voidImageViewer.exe");
+		if (GetFileAttributesW(check_exe) == INVALID_FILE_ATTRIBUTES)
+		{
+			// 防止误传系统或无关目录时删除文件。
+			return 1;
+		}
 		
 		// make sure no other process is running.
 		_viv_close_existing_process();
@@ -5474,6 +5640,7 @@ static int _viv_process_install_command_line_options(wchar_t *cl)
 		_viv_uninstall_delete_file(uninstall_path,(const utf8_t *)"voidImageViewer.exe");
 		
 		RemoveDirectory(uninstall_path);
+		viv_assoc_unregister_uninstall();
 	}
 	
 	if ((is_admin_install) || (is_standard_user_install))
@@ -5653,6 +5820,7 @@ static void _viv_process_command_line(wchar_t *cl)
 				p = string_skip_ws(p);
 				
 				window_wide = string_to_int(buf);
+				if (window_wide < 1) window_wide = 1;
 				set_window_rect = 1;
 			}
 			else
@@ -5662,6 +5830,7 @@ static void _viv_process_command_line(wchar_t *cl)
 				p = string_skip_ws(p);
 				
 				window_high = string_to_int(buf);
+				if (window_high < 1) window_high = 1;
 				set_window_rect = 1;
 			}		
 			else
@@ -5671,6 +5840,7 @@ static void _viv_process_command_line(wchar_t *cl)
 				p = string_skip_ws(p);
 
 				config_slideshow_rate = string_to_int(buf);
+				if (config_slideshow_rate < 1) config_slideshow_rate = 1;
 			}
 			else
 			if (string_icompare_lowercase_ascii(bufstart,"name") == 0)
@@ -5753,6 +5923,10 @@ static void _viv_process_command_line(wchar_t *cl)
 				
 				if (file_count == 1)
 				{
+					if (is_add && (!_viv_playlist_start) && (*_viv_current_fd->cFileName))
+					{
+						_viv_playlist_add_filename(_viv_current_fd->cFileName);
+					}
 					// add the last single filename.
 					// we have two modes:
 					// 1) playlist mode. (navigate the playlist)
@@ -5868,12 +6042,9 @@ static void _viv_process_command_line(wchar_t *cl)
 				_viv_toggle_fullscreen();
 			}
 		}
-		else
+		if (set_window_rect)
 		{
-			if (set_window_rect)
-			{
-				SetWindowPos(_viv_hwnd,0,window_x,window_y,window_wide,window_high,SWP_NOZORDER|SWP_NOACTIVATE);
-			}
+			SetWindowPos(_viv_hwnd,0,window_x,window_y,window_wide,window_high,SWP_NOZORDER|SWP_NOACTIVATE);
 		}
 
 		if (start_maximized)
@@ -5947,7 +6118,7 @@ static int _viv_init(int nCmdShow)
 		}
 	}
 	
-	debug_printf("viv %d.%d.%d.%d%s %s\n",VERSION_MAJOR,VERSION_MINOR,VERSION_REVISION,VERSION_BUILD,VERSION_TYPE,VERSION_TARGET_MACHINE);
+	debug_printf("viv %d.%d%s %s\n",VERSION_MAJOR,VERSION_MINOR,VERSION_TYPE,VERSION_TARGET_MACHINE);
 	
 	os_hinstance = GetModuleHandle(0);
 	
@@ -5970,7 +6141,11 @@ static int _viv_init(int nCmdShow)
 	{
 		HRESULT hr_com;
 		hr_com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);
-		if ((hr_com != S_OK) && (hr_com != S_FALSE))
+		if ((hr_com == S_OK) || (hr_com == S_FALSE))
+		{
+			_viv_com_ok = 1;
+		}
+		else
 		{
 			debug_printf("CoInitializeEx failed %08x\n",hr_com);
 		}
@@ -6004,6 +6179,10 @@ static int _viv_init(int nCmdShow)
 		gdiplusStartupInput.SuppressExternalCodecs = FALSE;
 	
 		gdiplus_ret = os_GdiplusStartup(&os_GdiplusToken,&gdiplusStartupInput,NULL);
+		if (gdiplus_ret == 0)
+		{
+			_viv_gdiplus_ok = 1;
+		}
 	}
 
 	// load settings
@@ -6019,11 +6198,12 @@ static int _viv_init(int nCmdShow)
 	
 	// process install command line options
 	{
-		if (_viv_process_install_command_line_options(GetCommandLineW()))
+		int install_ret = _viv_process_install_command_line_options(GetCommandLineW());
+		if (install_ret)
 		{
 			_viv_kill();
 			
-			return 0;
+			return (install_ret == 2) ? 1 : 0;
 		}
 	}
 
@@ -6147,8 +6327,8 @@ static int _viv_init(int nCmdShow)
 			default_high = ((monitor_rect.bottom - monitor_rect.top) * config_auto_fit_high_mul) / config_auto_fit_high_div;
 		}
 		
-		rect.left = ((monitor_rect.right - monitor_rect.left) / 2) - (default_wide / 2);
-		rect.top = ((monitor_rect.bottom - monitor_rect.top) / 2) - (default_high / 2);
+		rect.left = monitor_rect.left + ((monitor_rect.right - monitor_rect.left) / 2) - (default_wide / 2);
+		rect.top = monitor_rect.top + ((monitor_rect.bottom - monitor_rect.top) / 2) - (default_high / 2);
 		rect.right = rect.left + default_wide;
 		rect.bottom = rect.top + default_high;
 	}
@@ -6165,7 +6345,11 @@ static int _viv_init(int nCmdShow)
 		rect.left,rect.top,rect.right - rect.left,rect.bottom - rect.top,
 		0,config_show_menu ? _viv_hmenu : NULL,os_hinstance,NULL);
 
-	// 无边框改造：默认配置已全部为 0，无需再调用 _viv_update_frame() 调整边框。
+	if (!_viv_hwnd)
+	{
+		_viv_kill();
+		return 0;
+	}
 		
 	os_make_rect_completely_visible(_viv_hwnd,&rect);
 		
@@ -6282,10 +6466,15 @@ static void _viv_kill(void)
 	_viv_process_pending_clear();
 
 	// 所有帧位图已释放，取色 DC 不再引用任何位图，可以安全销毁。
+	_viv_transition_abort();
 	_viv_src_pixel_dc_free();
 
 	if (_viv_hwnd)
 	{
+		if ((_viv_hmenu) && (GetMenu(_viv_hwnd) == _viv_hmenu))
+		{
+			SetMenu(_viv_hwnd,NULL);
+		}
 		_viv_status_show(0);
 		_viv_controls_show(0);
 
@@ -6313,6 +6502,11 @@ static void _viv_kill(void)
 	{
 		DeleteObject(_viv_about_hfont);
 	}
+	if (_viv_cap_hfont)
+	{
+		DeleteObject(_viv_cap_hfont);
+		_viv_cap_hfont = NULL;
+	}
 
 	if (_viv_mutex)
 	{
@@ -6322,9 +6516,10 @@ static void _viv_kill(void)
 	_viv_playlist_clearall();
 	_viv_reply_clear_all();
 
-	if (os_GdiplusShutdown)
+	if (_viv_gdiplus_ok && os_GdiplusShutdown)
 	{
 		os_GdiplusShutdown(os_GdiplusToken);
+		_viv_gdiplus_ok = 0;
 	}
 
 	if (_viv_stobject_hmodule)
@@ -6332,7 +6527,11 @@ static void _viv_kill(void)
 		FreeLibrary(_viv_stobject_hmodule);
 	}
 	
-	CoUninitialize();
+	if (_viv_com_ok)
+	{
+		CoUninitialize();
+		_viv_com_ok = 0;
+	}
 	
 	DeleteCriticalSection(&_viv_cs);
 
@@ -6617,12 +6816,14 @@ static void _viv_recent_add_current(void)
 
 static void _viv_open_recent_or_favorite(const wchar_t *path)
 {
+	DWORD attrs;
 	if ((!path) || (!path[0]))
 	{
 		return;
 	}
 	
-	if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES)
+	attrs = GetFileAttributesW(path);
+	if ((attrs == INVALID_FILE_ATTRIBUTES) || (attrs & FILE_ATTRIBUTE_DIRECTORY))
 	{
 		wchar_t msg[STRING_SIZE];
 		
@@ -6634,13 +6835,11 @@ static void _viv_open_recent_or_favorite(const wchar_t *path)
 		return;
 	}
 	
-	if (_viv_filter_active)
+	if (_viv_open_from_filename(path))
 	{
-		_viv_filter_hide(1);
+		_viv_playlist_clearall();
 	}
-	
-	_viv_playlist_clearall();
-	if (!_viv_open_from_filename(path))
+	else
 	{
 		wchar_t msg[STRING_SIZE];
 		
@@ -6666,6 +6865,11 @@ static void _viv_favorite_toggle(void)
 	}
 	else
 	{
+		if ((_viv_load_failed) || (_viv_file_not_found))
+		{
+			MessageBeep(MB_ICONWARNING);
+			return;
+		}
 		if (!config_favorite_add(path))
 		{
 			MessageBeep(MB_ICONWARNING);
@@ -6693,10 +6897,30 @@ static void _viv_favorites_fill_list(HWND hwnd)
 	
 	ListBox_ResetContent(list_hwnd);
 	
-	count = config_favorite_count();
-	for(i=0;i<count;i++)
 	{
-		ListBox_AddString(list_hwnd,config_favorite_get(i));
+		HDC hdc = GetDC(list_hwnd);
+		HGDIOBJ old_font = hdc ? SelectObject(hdc,GetWindowFont(list_hwnd)) : NULL;
+		int max_wide = 0;
+		count = config_favorite_count();
+		for(i=0;i<count;i++)
+		{
+			const wchar_t *item = config_favorite_get(i);
+			ListBox_AddString(list_hwnd,item);
+			if (hdc && item)
+			{
+				SIZE sz;
+				if (GetTextExtentPoint32W(hdc,item,(int)string_get_length(item),&sz) && (sz.cx > max_wide))
+				{
+					max_wide = sz.cx;
+				}
+			}
+		}
+		if (hdc)
+		{
+			SelectObject(hdc,old_font);
+			ReleaseDC(list_hwnd,hdc);
+			SendMessage(list_hwnd,LB_SETHORIZONTALEXTENT,max_wide + 16,0);
+		}
 	}
 	
 	if (count)
@@ -6763,9 +6987,15 @@ static INT_PTR CALLBACK _viv_favorites_proc(HWND hwnd,UINT msg,WPARAM wParam,LPA
 						path[0] = 0;
 						if (ListBox_GetText(list_hwnd,sel,path) != LB_ERR)
 						{
+							int new_count;
 							config_favorite_remove(path);
 							config_save_settings(config_appdata);
 							_viv_favorites_fill_list(hwnd);
+							new_count = ListBox_GetCount(list_hwnd);
+							if (new_count > 0)
+							{
+								ListBox_SetCurSel(list_hwnd,(sel < new_count) ? sel : (new_count - 1));
+							}
 							_viv_populate_favorites_menu();
 						}
 					}
@@ -6797,6 +7027,43 @@ static INT_PTR CALLBACK _viv_favorites_proc(HWND hwnd,UINT msg,WPARAM wParam,LPA
 			}
 			break;
 			
+		case WM_SIZE:
+		{
+			RECT rc, dlg;
+			int margin, gap, btn_h, btn_w, btn_y, list_h, w, h;
+			GetClientRect(hwnd,&rc);
+			w = rc.right - rc.left;
+			h = rc.bottom - rc.top;
+			dlg.left = 0; dlg.top = 0; dlg.right = 8; dlg.bottom = 16;
+			MapDialogRect(hwnd,&dlg);
+			margin = dlg.right;
+			btn_h = dlg.bottom;
+			dlg.left = 0; dlg.top = 0; dlg.right = 6; dlg.bottom = 52;
+			MapDialogRect(hwnd,&dlg);
+			gap = dlg.right;
+			btn_w = dlg.bottom;
+			btn_y = h - margin - btn_h;
+			list_h = btn_y - margin - gap;
+			if (list_h < 20) list_h = 20;
+			MoveWindow(GetDlgItem(hwnd,IDC_FAVORITES_LIST),margin,margin,w - margin * 2,list_h,TRUE);
+			MoveWindow(GetDlgItem(hwnd,IDC_FAVORITES_OPEN),margin,btn_y,btn_w,btn_h,TRUE);
+			MoveWindow(GetDlgItem(hwnd,IDC_FAVORITES_REMOVE),margin + btn_w + gap,btn_y,btn_w,btn_h,TRUE);
+			MoveWindow(GetDlgItem(hwnd,IDC_FAVORITES_CLEAR),margin + (btn_w + gap) * 2,btn_y,btn_w,btn_h,TRUE);
+			MoveWindow(GetDlgItem(hwnd,IDCANCEL),w - margin - btn_w,btn_y,btn_w,btn_h,TRUE);
+			break;
+		}
+
+		case WM_GETMINMAXINFO:
+		{
+			RECT min_rc = {0,0,260,160};
+			if (MapDialogRect(hwnd,&min_rc) && (min_rc.right > 0) && (min_rc.bottom > 0))
+			{
+				((MINMAXINFO *)lParam)->ptMinTrackSize.x = min_rc.right;
+				((MINMAXINFO *)lParam)->ptMinTrackSize.y = min_rc.bottom;
+			}
+			return TRUE;
+		}
+
 		case WM_CLOSE:
 			EndDialog(hwnd,0);
 			return TRUE;
@@ -6808,11 +7075,6 @@ static INT_PTR CALLBACK _viv_favorites_proc(HWND hwnd,UINT msg,WPARAM wParam,LPA
 static void _viv_show_favorites(void)
 {
 	int ret;
-	
-	if (_viv_filter_active)
-	{
-		_viv_filter_hide(1);
-	}
 	
 	_viv_favorites_open_path[0] = 0;
 	
@@ -6828,33 +7090,11 @@ static void _viv_show_favorites(void)
 
 static int _viv_filter_match(const WIN32_FIND_DATA *fd)
 {
-	const wchar_t *text;
-	const wchar_t *haystack;
-	int is_path_search;
-	
-	if ((!_viv_filter_active) || (!_viv_filter_text[0]))
-	{
-		return 1;
-	}
-	
 	if (!fd)
 	{
-		return 0;
+		return ((!_viv_filter_active) || (!_viv_filter_text[0])) ? 1 : 0;
 	}
-	
-	is_path_search = 0;
-	for(text=_viv_filter_text;*text;text++)
-	{
-		if ((*text == '\\') || (*text == '/') || (*text == ':'))
-		{
-			is_path_search = 1;
-			break;
-		}
-	}
-	
-	haystack = is_path_search ? fd->cFileName : string_get_filename_part(fd->cFileName);
-	
-	return StrStrI(haystack,_viv_filter_text) ? 1 : 0;
+	return filter_logic_match(_viv_filter_active,_viv_filter_text,string_get_filename_part(fd->cFileName),fd->cFileName);
 }
 
 static void _viv_filter_update_count(void)
@@ -7001,10 +7241,15 @@ static void _viv_filter_position(void)
 	GetWindowRect(_viv_filter_hwnd,&filter_rect);
 	
 	wide = filter_rect.right - filter_rect.left;
-	offset = (8 * os_logical_wide) / 96;
+	offset = (8 * os_logical_high) / 96;
+	if ((!_viv_is_fullscreen) && (_viv_cap_btns_enabled) && (!_viv_is_hover_hide))
+	{
+		offset += _VIV_CAP_BTN_H;
+	}
 	
 	x = wnd_rect.left + ((wnd_rect.right - wnd_rect.left - wide) / 2);
 	y = wnd_rect.top + offset;
+	if (y < 0) y = 8;
 	
 	SetWindowPos(_viv_filter_hwnd,HWND_TOP,x,y,0,0,SWP_NOSIZE | SWP_NOACTIVATE);
 }
@@ -7375,10 +7620,8 @@ static void _viv_info_refresh(void)
 		{
 			int bits;
 			
-			bits = 0;
-			if (pixel_format == 0x00030803) bits = 8;       // 8bppIndexed
-			else if (pixel_format == 0x00021808) bits = 24; // 24bppRGB
-			else if (pixel_format) bits = 32;
+			// GDI+ PixelFormat 的位深直接编码在第 8..15 位。
+			bits = pixel_format ? ((pixel_format >> 8) & 0xFF) : 0;
 			
 			if (bits)
 			{
@@ -7459,7 +7702,7 @@ static void _viv_info_refresh(void)
 		
 		if (metadata.has_exposure_time)
 		{
-			if ((metadata.exposure_time >= (1.0 / 1000000.0)) && (metadata.exposure_time < 1.0))
+			if ((metadata.exposure_time >= (1.0 / 1000000.0)) && (metadata.exposure_time <= 0.5))
 			{
 				int denominator;
 				
@@ -7559,11 +7802,13 @@ static void _viv_info_refresh(void)
 			if (metadata.has_gps_latitude)
 			{
 				_viv_info_format_one_decimal(sec,metadata.gps_latitude[2]);
-				wsprintfW(value,L"%d°%d'%s\"%s",
-					(int)metadata.gps_latitude[0],
-					(int)metadata.gps_latitude[1],
-					sec,
-					metadata.gps_latitude_ref);
+				{
+					double d0 = metadata.gps_latitude[0];
+					double d1 = metadata.gps_latitude[1];
+					int deg = (d0 == d0 && d0 >= 0.0 && d0 <= 90.0) ? (int)d0 : 0;
+					int min = (d1 == d1 && d1 >= 0.0 && d1 < 60.0) ? (int)d1 : 0;
+					wsprintfW(value,L"%d°%d'%s\"%s",deg,min,sec,metadata.gps_latitude_ref);
+				}
 				_viv_info_add_localized_row(list_hwnd,LOCALIZATION_ID_INFO_GPS_LATITUDE,value);
 				exif_count++;
 			}
@@ -7571,11 +7816,13 @@ static void _viv_info_refresh(void)
 			if (metadata.has_gps_longitude)
 			{
 				_viv_info_format_one_decimal(sec,metadata.gps_longitude[2]);
-				wsprintfW(value,L"%d°%d'%s\"%s",
-					(int)metadata.gps_longitude[0],
-					(int)metadata.gps_longitude[1],
-					sec,
-					metadata.gps_longitude_ref);
+				{
+					double d0 = metadata.gps_longitude[0];
+					double d1 = metadata.gps_longitude[1];
+					int deg = (d0 == d0 && d0 >= 0.0 && d0 <= 180.0) ? (int)d0 : 0;
+					int min = (d1 == d1 && d1 >= 0.0 && d1 < 60.0) ? (int)d1 : 0;
+					wsprintfW(value,L"%d°%d'%s\"%s",deg,min,sec,metadata.gps_longitude_ref);
+				}
 				_viv_info_add_localized_row(list_hwnd,LOCALIZATION_ID_INFO_GPS_LONGITUDE,value);
 				exif_count++;
 			}
@@ -7749,7 +7996,7 @@ static void _viv_info_save_geometry(void)
 {
 	RECT rect;
 	
-	if (!IsWindow(_viv_info_hwnd))
+	if ((!IsWindow(_viv_info_hwnd)) || IsIconic(_viv_info_hwnd))
 	{
 		return;
 	}
@@ -7833,50 +8080,65 @@ static INT_PTR CALLBACK _viv_info_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM l
 		case WM_SIZE:
 		{
 			HWND list_hwnd;
-			RECT rect;
-			int wide;
-			int high;
-			int button_y;
-			int dpi;
+			RECT rect, dlg;
+			int wide, high, margin, gap, btn_h, btn_copy_w, btn_ref_w, btn_close_w, button_y, x;
 			
 			GetClientRect(hwnd,&rect);
 			wide = rect.right - rect.left;
 			high = rect.bottom - rect.top;
-			dpi = os_logical_wide;
-			button_y = high - ((22 * dpi) / 96);
+			dlg.left = 0; dlg.top = 0; dlg.right = 8; dlg.bottom = 16;
+			MapDialogRect(hwnd,&dlg);
+			margin = dlg.right;
+			btn_h = dlg.bottom;
+			dlg.left = 0; dlg.top = 0; dlg.right = 6; dlg.bottom = 6;
+			MapDialogRect(hwnd,&dlg);
+			gap = dlg.right;
+			dlg.left = 0; dlg.top = 0; dlg.right = 62; dlg.bottom = 56;
+			MapDialogRect(hwnd,&dlg);
+			btn_copy_w = dlg.right;
+			btn_ref_w = dlg.bottom;
+			dlg.left = 0; dlg.top = 0; dlg.right = 54; dlg.bottom = 0;
+			MapDialogRect(hwnd,&dlg);
+			btn_close_w = dlg.right;
+			button_y = high - margin - btn_h;
 			
 			list_hwnd = GetDlgItem(hwnd,IDC_INFO_LIST);
 			if (list_hwnd)
 			{
 				RECT list_rect;
-				int list_wide;
-				
-				MoveWindow(list_hwnd,(6 * dpi) / 96,(6 * dpi) / 96,
-					wide - ((12 * dpi) / 96),button_y - ((8 * dpi) / 96),TRUE);
-				
+				int list_wide, list_high;
+				list_high = button_y - margin - gap;
+				if (list_high < 20) list_high = 20;
+				MoveWindow(list_hwnd,margin,margin,wide - margin * 2,list_high,TRUE);
 				GetClientRect(list_hwnd,&list_rect);
-				list_wide = list_rect.right - list_rect.left - ((140 * dpi) / 96) - 4;
-				if (list_wide < (60 * dpi) / 96)
+				list_wide = list_rect.right - list_rect.left - ((140 * os_logical_wide) / 96) - 4;
+				if (list_wide < (60 * os_logical_wide) / 96)
 				{
-					list_wide = (60 * dpi) / 96;
+					list_wide = (60 * os_logical_wide) / 96;
 				}
 				ListView_SetColumnWidth(list_hwnd,1,list_wide);
 			}
 			
-			MoveWindow(GetDlgItem(hwnd,IDC_INFO_COPY),wide - ((176 * dpi) / 96),button_y,
-				(54 * dpi) / 96,(14 * dpi) / 96,TRUE);
-			MoveWindow(GetDlgItem(hwnd,IDC_INFO_REFRESH),wide - ((118 * dpi) / 96),button_y,
-				(50 * dpi) / 96,(14 * dpi) / 96,TRUE);
-			MoveWindow(GetDlgItem(hwnd,IDCANCEL),wide - ((64 * dpi) / 96),button_y,
-				(56 * dpi) / 96,(14 * dpi) / 96,TRUE);
+			x = wide - margin - btn_close_w;
+			MoveWindow(GetDlgItem(hwnd,IDCANCEL),x,button_y,btn_close_w,btn_h,TRUE);
+			x -= gap + btn_ref_w;
+			MoveWindow(GetDlgItem(hwnd,IDC_INFO_REFRESH),x,button_y,btn_ref_w,btn_h,TRUE);
+			x -= gap + btn_copy_w;
+			MoveWindow(GetDlgItem(hwnd,IDC_INFO_COPY),x,button_y,btn_copy_w,btn_h,TRUE);
 			
 			break;
 		}
 		
 		case WM_GETMINMAXINFO:
-			((MINMAXINFO *)lParam)->ptMinTrackSize.x = (360 * os_logical_wide) / 96;
-			((MINMAXINFO *)lParam)->ptMinTrackSize.y = (300 * os_logical_wide) / 96;
+		{
+			RECT min_rc = {0,0,280,220};
+			if (MapDialogRect(hwnd,&min_rc) && (min_rc.right > 0) && (min_rc.bottom > 0))
+			{
+				((MINMAXINFO *)lParam)->ptMinTrackSize.x = min_rc.right;
+				((MINMAXINFO *)lParam)->ptMinTrackSize.y = min_rc.bottom;
+			}
 			return TRUE;
+		}
 			
 		case WM_COMMAND:
 			
@@ -8269,9 +8531,10 @@ debug_printf("next %d\n",config_shuffle);
 					{
 						for(scan=0;scan<_viv_playlist_count;scan++)
 						{
-							if (_viv_filter_match(&_viv_playlist_shuffle_indexes[index]->fd))
+							const WIN32_FIND_DATA *cand = &_viv_playlist_shuffle_indexes[index]->fd;
+							if (_viv_filter_match(cand) && (StrCmpIW(cand->cFileName,_viv_current_fd->cFileName) != 0))
 							{
-								os_copy_memory(&best_fd,&_viv_playlist_shuffle_indexes[index]->fd,sizeof(WIN32_FIND_DATA));
+								os_copy_memory(&best_fd,cand,sizeof(WIN32_FIND_DATA));
 								found = 1;
 								break;
 							}
@@ -8393,7 +8656,8 @@ debug_printf("FIND next\n");
 								continue;
 							}
 							
-							compare_ret = _viv_fd_compare(&fd,_viv_current_fd);
+							// 统一用拼好完整路径的 filter_fd 比较，修复按完整路径排序错乱。
+							compare_ret = _viv_fd_compare(&filter_fd,_viv_current_fd);
 
 							if (compare_ret != 0)
 							{
@@ -8401,11 +8665,9 @@ debug_printf("FIND next\n");
 								{
 									if (compare_ret < 0)
 									{
-										if ((!got_best) || (_viv_fd_compare(&fd,&best_fd) > 0))
+										if ((!got_best) || (_viv_fd_compare(&filter_fd,&best_fd) > 0))
 										{
-											string_path_combine(search_wbuf,path_wbuf,fd.cFileName);
-											string_copy_with_bufsize(fd.cFileName,MAX_PATH,search_wbuf);
-											os_copy_memory(&best_fd,&fd,sizeof(WIN32_FIND_DATA));
+											os_copy_memory(&best_fd,&filter_fd,sizeof(WIN32_FIND_DATA));
 											got_best = 1;
 										}
 									}
@@ -8414,11 +8676,9 @@ debug_printf("FIND next\n");
 								{
 									if (compare_ret > 0)
 									{
-										if ((!got_best) || (_viv_fd_compare(&fd,&best_fd) < 0))
+										if ((!got_best) || (_viv_fd_compare(&filter_fd,&best_fd) < 0))
 										{
-											string_path_combine(search_wbuf,path_wbuf,fd.cFileName);
-											string_copy_with_bufsize(fd.cFileName,MAX_PATH,search_wbuf);
-											os_copy_memory(&best_fd,&fd,sizeof(WIN32_FIND_DATA));
+											os_copy_memory(&best_fd,&filter_fd,sizeof(WIN32_FIND_DATA));
 											got_best = 1;
 										}
 									}		
@@ -8428,22 +8688,17 @@ debug_printf("FIND next\n");
 							// compare with start..
 							if (prev)
 							{
-								if ((!got_start) || (_viv_fd_compare(&fd,&start_fd) > 0))
+								if ((!got_start) || (_viv_fd_compare(&filter_fd,&start_fd) > 0))
 								{
-									string_path_combine(search_wbuf,path_wbuf,fd.cFileName);
-									string_copy_with_bufsize(fd.cFileName,MAX_PATH,search_wbuf);
-									os_copy_memory(&start_fd,&fd,sizeof(WIN32_FIND_DATA));
-									
+									os_copy_memory(&start_fd,&filter_fd,sizeof(WIN32_FIND_DATA));
 									got_start = 1;
 								}
 							}
 							else
 							{
-								if ((!got_start) || (_viv_fd_compare(&fd,&start_fd) < 0))
+								if ((!got_start) || (_viv_fd_compare(&filter_fd,&start_fd) < 0))
 								{
-									string_path_combine(search_wbuf,path_wbuf,fd.cFileName);
-									string_copy_with_bufsize(fd.cFileName,MAX_PATH,search_wbuf);
-									os_copy_memory(&start_fd,&fd,sizeof(WIN32_FIND_DATA));
+									os_copy_memory(&start_fd,&filter_fd,sizeof(WIN32_FIND_DATA));
 									got_start = 1;
 								}
 							}
@@ -8626,21 +8881,17 @@ static void _viv_home(int end,int is_preload)
 						
 						if (end)
 						{
-							if ((!got_best) || (_viv_fd_compare(&fd,&best_fd) > 0))
+							if ((!got_best) || (_viv_fd_compare(&filter_fd,&best_fd) > 0))
 							{
-								string_path_combine(search_wbuf,path_wbuf,fd.cFileName);
-								string_copy_with_bufsize(fd.cFileName,MAX_PATH,search_wbuf);
-								os_copy_memory(&best_fd,&fd,sizeof(WIN32_FIND_DATA));
+								os_copy_memory(&best_fd,&filter_fd,sizeof(WIN32_FIND_DATA));
 								got_best = 1;
 							}
 						}
 						else
 						{
-							if ((!got_best) || (_viv_fd_compare(&fd,&best_fd) < 0))
+							if ((!got_best) || (_viv_fd_compare(&filter_fd,&best_fd) < 0))
 							{
-								string_path_combine(search_wbuf,path_wbuf,fd.cFileName);
-								string_copy_with_bufsize(fd.cFileName,MAX_PATH,search_wbuf);
-								os_copy_memory(&best_fd,&fd,sizeof(WIN32_FIND_DATA));
+								os_copy_memory(&best_fd,&filter_fd,sizeof(WIN32_FIND_DATA));
 								got_best = 1;
 							}		
 						}
@@ -9292,7 +9543,7 @@ static void _viv_get_render_size(int *prw,int *prh)
 	wide = rect.right - rect.left;
 	high = rect.bottom - rect.top - _viv_get_status_high() - _viv_get_controls_high();
 	
-	if (!((wide) && (high)))
+	if ((wide <= 0) || (high <= 0))
 	{
 		*prw = 0;
 		*prh = 0;
@@ -9319,7 +9570,7 @@ static void _viv_get_render_size(int *prw,int *prh)
 	
 	if (config_keep_aspect_ratio)
 	{
-		if ((high * _viv_image_wide) / _viv_image_high < wide)
+		if ((((__int64)high * (__int64)_viv_image_wide) / _viv_image_high) < wide)
 		{
 			// tall image.
 			// add  _viv_image_high - 1 so when we resize the window to 50% it stretches to the screen edges correctly.
@@ -9449,19 +9700,16 @@ static void _viv_set_custom_rate(void)
 		// selecting a custom rate turns off the animation-duration mode.
 		config_slideshow_use_animation_duration = 0;
 
-		switch(config_slideshow_custom_rate_type)
 		{
-			case 0:
-				config_slideshow_rate = config_slideshow_custom_rate;
-				break;
-
-			case 1:
-				config_slideshow_rate = config_slideshow_custom_rate * 1000;
-				break;
-
-			case 2:
-				config_slideshow_rate = config_slideshow_custom_rate * 1000 * 60;
-				break;
+			__int64 ms = config_slideshow_custom_rate;
+			switch(config_slideshow_custom_rate_type)
+			{
+				case 1: ms *= 1000; break;
+				case 2: ms *= 60000; break;
+			}
+			if (ms < 1) ms = 1;
+			if (ms > 0x7fffffffLL) ms = 0x7fffffffLL;
+			config_slideshow_rate = (int)ms;
 		}
 
 		if (config_slideshow_rate < 1)
@@ -9606,7 +9854,7 @@ static int _viv_transition_get_alpha(void)
 	if (duration < 50) duration = 50;
 	if (duration > 2000) duration = 2000;
 
-	elapsed = os_get_tick_count() - _viv_transition_start_tick;
+	elapsed = os_get_tick_ms() - _viv_transition_start_tick;
 	if (elapsed >= (VIV_UINT64)duration)
 	{
 		return 0;
@@ -9680,7 +9928,13 @@ static void _viv_transition_start(void)
 	}
 
 	{
-		HGDIOBJ old_obj = SelectObject(mem_hdc, _viv_transition_old_screen_bitmap);
+		HGDIOBJ old_obj;
+		DWORD layout = os_GetLayout ? os_GetLayout(screen_hdc) : GDI_ERROR;
+		if (layout != GDI_ERROR)
+		{
+			SetLayout(mem_hdc, layout);
+		}
+		old_obj = SelectObject(mem_hdc, _viv_transition_old_screen_bitmap);
 		BitBlt(mem_hdc, 0, 0, sw, sh, screen_hdc, 0, 0, SRCCOPY);
 		SelectObject(mem_hdc, old_obj);
 	}
@@ -9690,11 +9944,14 @@ static void _viv_transition_start(void)
 
 	_viv_transition_screen_wide = sw;
 	_viv_transition_screen_high = sh;
-	_viv_transition_start_tick = os_get_tick_count();
+	_viv_transition_start_tick = os_get_tick_ms();
 	_viv_transition_active = 1;
 
 	// Arm the transition timer (15ms ~ 67fps).
-	SetTimer(_viv_hwnd, VIV_ID_TRANSITION_TIMER, 15, NULL);
+	if (!SetTimer(_viv_hwnd, VIV_ID_TRANSITION_TIMER, 15, NULL))
+	{
+		_viv_transition_abort();
+	}
 }
 
 // End the transition: mark inactive, kill timer, free the snapshot.
@@ -9837,7 +10094,7 @@ static void _viv_check_menus(HMENU hmenu)
 				
 	_viv_get_render_size(&rw,&rh);
 	
-	is_image_enabled = ((*_viv_current_fd->cFileName) && (!_viv_file_not_found) && (!_viv_load_failed)) ? MF_ENABLED : MF_DISABLED;
+	is_image_enabled = ((*_viv_current_fd->cFileName) && (!_viv_file_not_found) && (!_viv_load_failed)) ? MF_ENABLED : (MF_DISABLED | MF_GRAYED);
 
 	EnableMenuItem(hmenu,VIV_ID_FILE_CLOSE,is_image_enabled);
 	EnableMenuItem(hmenu,VIV_ID_EDIT_COPY,is_image_enabled);
@@ -9868,26 +10125,27 @@ static void _viv_check_menus(HMENU hmenu)
 	CheckMenuItem(hmenu,VIV_ID_VIEW_ALLOW_SHRINKING,config_allow_shrinking ? MF_CHECKED : MF_UNCHECKED);
 	CheckMenuItem(hmenu,VIV_ID_VIEW_KEEP_ASPECT_RATIO,config_keep_aspect_ratio ? MF_CHECKED : MF_UNCHECKED);
 	CheckMenuItem(hmenu,VIV_ID_VIEW_FILL_WINDOW,fill_window ? MF_CHECKED : MF_UNCHECKED);
-	CheckMenuItem(hmenu,VIV_ID_VIEW_1TO1,((rw == _viv_image_wide) && (rh == _viv_image_high)) ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_VIEW_1TO1,((_viv_image_wide > 0) && (_viv_image_high > 0) && (rw == _viv_image_wide) && (rh == _viv_image_high)) ? MF_CHECKED : MF_UNCHECKED);
 	CheckMenuItem(hmenu,VIV_ID_VIEW_FULLSCREEN,_viv_is_fullscreen ? MF_CHECKED : MF_UNCHECKED);
 	CheckMenuItem(hmenu,VIV_ID_VIEW_SLIDESHOW,is_slideshow ? MF_CHECKED : MF_UNCHECKED);
-	CheckMenuItem(hmenu,VIV_ID_VIEW_ONTOP_ALWAYS,config_ontop == 1 ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
-	CheckMenuItem(hmenu,VIV_ID_VIEW_ONTOP_WHILE_PLAYING_OR_ANIMATING,config_ontop == 2 ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
-	CheckMenuItem(hmenu,VIV_ID_VIEW_ONTOP_NEVER,config_ontop == 0 ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
+	CheckMenuItem(hmenu,VIV_ID_VIEW_ONTOP_ALWAYS,config_ontop == 1 ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_VIEW_ONTOP_WHILE_PLAYING_OR_ANIMATING,config_ontop == 2 ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_VIEW_ONTOP_NEVER,config_ontop == 0 ? MF_CHECKED : MF_UNCHECKED);
 
-	CheckMenuItem(hmenu,VIV_ID_VIEW_TRANSITION_NONE,config_transition_type == 0 ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
-	CheckMenuItem(hmenu,VIV_ID_VIEW_TRANSITION_FADE,config_transition_type == 1 ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
+	CheckMenuItem(hmenu,VIV_ID_VIEW_TRANSITION_NONE,config_transition_type == 0 ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_VIEW_TRANSITION_FADE,config_transition_type == 1 ? MF_CHECKED : MF_UNCHECKED);
 
-	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_ENGLISH, localization_language == LOCALIZATION_LANGUAGE_ENGLISH ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
-	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_CHINESE_SIMPLIFIED, localization_language == LOCALIZATION_LANGUAGE_CHINESE_SIMPLIFIED ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
-	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_JAPANESE, localization_language == LOCALIZATION_LANGUAGE_JAPANESE ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
-	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_KOREAN, localization_language == LOCALIZATION_LANGUAGE_KOREAN ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
-	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_FRENCH, localization_language == LOCALIZATION_LANGUAGE_FRENCH ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
-	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_GERMAN, localization_language == LOCALIZATION_LANGUAGE_GERMAN ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
-	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_SPANISH, localization_language == LOCALIZATION_LANGUAGE_SPANISH ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
-	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_PORTUGUESE, localization_language == LOCALIZATION_LANGUAGE_PORTUGUESE ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
-	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_ITALIAN, localization_language == LOCALIZATION_LANGUAGE_ITALIAN ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
-	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_ARABIC, localization_language == LOCALIZATION_LANGUAGE_ARABIC ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
+	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_AUTO, config_language == -1 ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_ENGLISH, config_language == LOCALIZATION_LANGUAGE_ENGLISH ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_CHINESE_SIMPLIFIED, config_language == LOCALIZATION_LANGUAGE_CHINESE_SIMPLIFIED ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_JAPANESE, config_language == LOCALIZATION_LANGUAGE_JAPANESE ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_KOREAN, config_language == LOCALIZATION_LANGUAGE_KOREAN ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_FRENCH, config_language == LOCALIZATION_LANGUAGE_FRENCH ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_GERMAN, config_language == LOCALIZATION_LANGUAGE_GERMAN ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_SPANISH, config_language == LOCALIZATION_LANGUAGE_SPANISH ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_PORTUGUESE, config_language == LOCALIZATION_LANGUAGE_PORTUGUESE ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_ITALIAN, config_language == LOCALIZATION_LANGUAGE_ITALIAN ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_LANGUAGE_ARABIC, config_language == LOCALIZATION_LANGUAGE_ARABIC ? MF_CHECKED : MF_UNCHECKED);
 
 	CheckMenuItem(hmenu,VIV_ID_SLIDESHOW_PAUSE,_viv_is_slideshow ? MF_CHECKED : MF_UNCHECKED);
 
@@ -9923,25 +10181,25 @@ static void _viv_check_menus(HMENU hmenu)
 		{
 			WORD command_id = VIV_ID_SLIDESHOW_RATE_250 + i;
 
-			CheckMenuItem(hmenu,command_id,slideshow_rate_id == command_id ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
+			CheckMenuItem(hmenu,command_id,slideshow_rate_id == command_id ? MF_CHECKED : MF_UNCHECKED);
 		}
 	}
 
-	CheckMenuItem(hmenu,VIV_ID_SLIDESHOW_RATE_CUSTOM,slideshow_rate_id == VIV_ID_SLIDESHOW_RATE_CUSTOM ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
-	CheckMenuItem(hmenu,VIV_ID_SLIDESHOW_RATE_ANIMATION_DURATION,slideshow_rate_id == VIV_ID_SLIDESHOW_RATE_ANIMATION_DURATION ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
+	CheckMenuItem(hmenu,VIV_ID_SLIDESHOW_RATE_CUSTOM,slideshow_rate_id == VIV_ID_SLIDESHOW_RATE_CUSTOM ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_SLIDESHOW_RATE_ANIMATION_DURATION,slideshow_rate_id == VIV_ID_SLIDESHOW_RATE_ANIMATION_DURATION ? MF_CHECKED : MF_UNCHECKED);
 
 	CheckMenuItem(hmenu,VIV_ID_ANIMATION_PLAY_PAUSE,_viv_animation_play ? MF_CHECKED : MF_UNCHECKED);
 	
 	CheckMenuItem(hmenu,VIV_ID_NAV_SHUFFLE,config_shuffle ? MF_CHECKED : MF_UNCHECKED);
 	
-	CheckMenuItem(hmenu,VIV_ID_NAV_SORT_NAME,config_nav_sort == CONFIG_NAV_SORT_NAME ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
-	CheckMenuItem(hmenu,VIV_ID_NAV_SORT_FULL_PATH,config_nav_sort == CONFIG_NAV_SORT_FULL_PATH_AND_FILENAME ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
-	CheckMenuItem(hmenu,VIV_ID_NAV_SORT_SIZE,config_nav_sort == CONFIG_NAV_SORT_SIZE ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
-	CheckMenuItem(hmenu,VIV_ID_NAV_SORT_DATE_MODIFIED,config_nav_sort == CONFIG_NAV_SORT_DATE_MODIFIED ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
-	CheckMenuItem(hmenu,VIV_ID_NAV_SORT_DATE_CREATED,config_nav_sort == CONFIG_NAV_SORT_DATE_CREATED ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
+	CheckMenuItem(hmenu,VIV_ID_NAV_SORT_NAME,config_nav_sort == CONFIG_NAV_SORT_NAME ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_NAV_SORT_FULL_PATH,config_nav_sort == CONFIG_NAV_SORT_FULL_PATH_AND_FILENAME ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_NAV_SORT_SIZE,config_nav_sort == CONFIG_NAV_SORT_SIZE ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_NAV_SORT_DATE_MODIFIED,config_nav_sort == CONFIG_NAV_SORT_DATE_MODIFIED ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_NAV_SORT_DATE_CREATED,config_nav_sort == CONFIG_NAV_SORT_DATE_CREATED ? MF_CHECKED : MF_UNCHECKED);
 
-	CheckMenuItem(hmenu,VIV_ID_NAV_SORT_ASCENDING,config_nav_sort_ascending ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
-	CheckMenuItem(hmenu,VIV_ID_NAV_SORT_DESCENDING,(!config_nav_sort_ascending) ? (MF_CHECKED|MFT_RADIOCHECK) : (MF_UNCHECKED|MFT_RADIOCHECK));
+	CheckMenuItem(hmenu,VIV_ID_NAV_SORT_ASCENDING,config_nav_sort_ascending ? MF_CHECKED : MF_UNCHECKED);
+	CheckMenuItem(hmenu,VIV_ID_NAV_SORT_DESCENDING,(!config_nav_sort_ascending) ? MF_CHECKED : MF_UNCHECKED);
 	
 	}
 
@@ -9960,19 +10218,27 @@ static void _viv_delete(int permanently)
 		fo.hwnd = _viv_hwnd;
 		fo.wFunc = FO_DELETE;
 		fo.pFrom = filename_list;
+		int was_playlist;
 		fo.fFlags = permanently ? 0 : FOF_ALLOWUNDO;
+		was_playlist = (_viv_playlist_start != NULL);
 
+		_viv_modal_dialog_count++;
 		if (SHFileOperation(&fo) == 0)
 		{
+			_viv_modal_dialog_count--;
 			if (!fo.fAnyOperationsAborted)
 			{
 				_viv_playlist_delete(&fd);
 			
-				if (!_viv_next(0,1,0,0))
+				if ((was_playlist && !_viv_playlist_start) || (!_viv_next(0,1,0,0)))
 				{
 					_viv_blank();
 				}
 			}
+		}
+		else
+		{
+			_viv_modal_dialog_count--;
 		}
 	}
 }
@@ -10016,7 +10282,7 @@ static INT_PTR CALLBACK _viv_rename_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM
 						GetDlgItemText(hwnd,IDC_RENAME_EDIT,new_filename,STRING_SIZE);
 						
 						string_get_path_part(path,old_filename);
-						ext = string_get_extension(old_filename);
+						ext = string_get_extension(string_get_filename_part(old_filename));
 						dont_end_dialog = 0;
 						
 						string_path_combine(new_full_path_and_filename,path,new_filename);
@@ -10071,22 +10337,38 @@ static INT_PTR CALLBACK _viv_rename_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM
 										}
 									}	
 									
-									// has the current file changed? slideshow could make this a different filename
-									if (string_compare(old_filename,_viv_current_fd->cFileName) == 0)
+									_viv_playlist_rename(old_filename,file_op_new_name);
+									if (config_favorite_contains(old_filename))
 									{
-										// rename
-										string_copy_with_bufsize(_viv_current_fd->cFileName,MAX_PATH,file_op_new_name);
-										
-										_viv_playlist_rename(old_filename,file_op_new_name);
+										config_favorite_remove(old_filename);
+										config_favorite_add(file_op_new_name);
+										_viv_populate_favorites_menu();
+									}
+									config_recent_remove(old_filename);
+									config_recent_add(file_op_new_name);
+									_viv_populate_recent_menu();
 
+									// has the current file changed? slideshow could make this a different filename
+									if (StrCmpIW(old_filename,_viv_current_fd->cFileName) == 0)
+									{
+										string_copy_with_bufsize(_viv_current_fd->cFileName,MAX_PATH,file_op_new_name);
+										if (_viv_frame_fd)
+										{
+											string_copy_with_bufsize(_viv_frame_fd->cFileName,MAX_PATH,file_op_new_name);
+										}
 										_viv_update_title();
-									}						
+										_viv_info_refresh();
+									}
 								}
 
 								if (fo.hNameMappings)
 								{
 									SHFreeNameMappings(fo.hNameMappings);
 								}							
+							}
+							else
+							{
+								dont_end_dialog = 1;
 							}
 						}
 
@@ -10146,7 +10428,6 @@ static void _viv_copy(int cut)
 				{
 					DROPFILES *df;
 					
-					// build the dropfiles struct
 					df = (DROPFILES *)GlobalLock(hmem);
 					if (df)
 					{
@@ -10161,11 +10442,15 @@ static void _viv_copy(int cut)
 						((wchar_t *)(df + 1))[wlen+1] = 0;
 
 						GlobalUnlock(hmem);
+						if (!SetClipboardData(CF_HDROP,hmem))
+						{
+							GlobalFree(hmem);
+						}
 					}
-
-					// looking at example code,none seem to free hglobal.
-					// apparently the system now owns the handle 
-					SetClipboardData(CF_HDROP,hmem);
+					else
+					{
+						GlobalFree(hmem);
+					}
 				}
 			}
 			
@@ -10177,18 +10462,21 @@ static void _viv_copy(int cut)
 				{
 					DWORD *effect;
 					
-					// build the dropfiles struct
 					effect = (DWORD *)GlobalLock(hmem);
 					if (effect)
 					{
 						*effect = cut ? DROPEFFECT_MOVE : (DROPEFFECT_COPY|DROPEFFECT_LINK);
 
 						GlobalUnlock(hmem);
+						if (!SetClipboardData(_viv_get_CF_PREFERREDDROPEFFECT(),hmem))
+						{
+							GlobalFree(hmem);
+						}
 					}
-
-					// looking at example code,none seem to free hglobal.
-					// apparently the system now owns the handle 
-					SetClipboardData(_viv_get_CF_PREFERREDDROPEFFECT(),hmem);
+					else
+					{
+						GlobalFree(hmem);
+					}
 				}
 			}
 						
@@ -10216,7 +10504,6 @@ static void _viv_copy_filename(void)
 				{
 					wchar_t *wstring;
 					
-					// build the dropfiles struct
 					wstring = (wchar_t *)GlobalLock(hmem);
 					if (wstring)
 					{
@@ -10224,11 +10511,15 @@ static void _viv_copy_filename(void)
 						wstring[wlen] = 0;
 
 						GlobalUnlock(hmem);
+						if (!SetClipboardData(CF_UNICODETEXT,hmem))
+						{
+							GlobalFree(hmem);
+						}
 					}
-
-					// looking at example code,none seem to free hglobal.
-					// apparently the system now owns the handle 
-					SetClipboardData(CF_UNICODETEXT,hmem);
+					else
+					{
+						GlobalFree(hmem);
+					}
 				}
 			}
 			
@@ -10274,7 +10565,10 @@ static void _viv_set_clipboard_image(void)
 							SelectObject(mem2_hdc,last_mem2_hbitmap);
 							SelectObject(mem1_hdc,last_mem1_hbitmap);
 							
-							SetClipboardData(CF_BITMAP,mem1_hbitmap);
+							if (!SetClipboardData(CF_BITMAP,mem1_hbitmap))
+							{
+								DeleteObject(mem1_hbitmap);
+							}
 						}
 
 						DeleteDC(mem2_hdc);
@@ -10438,43 +10732,38 @@ static void _viv_edit_rotate(int counterclockwise)
 	if (*_viv_current_fd->cFileName)
 	{
 		// FIXME: we need to wait for image to load.
-		if (_viv_frame_loaded_count == _viv_frame_count)
+		if ((_viv_frame_count > 0) && _viv_frames && (_viv_frame_loaded_count == _viv_frame_count))
 		{
-			// this tends to fail if called too quickly after a previous call
-			// can't seem to catch the error ..
 			if (os_shell_execute(_viv_hwnd,_viv_current_fd->cFileName,1,counterclockwise ? "rotate270" : "rotate90",0))
 			{
 				int i;
 				int temp;
+				int all_ok = 1;
 
-				// rotate images in memory too
-				
 				for(i=0;i<_viv_frame_count;i++)
 				{
-					HBITMAP new_hbitmap;
-					
-					// i do the reverse to reverse the orientation.
-					new_hbitmap = _viv_orientate_hbitmap(_viv_frames[i].hbitmap,counterclockwise ? 8 : 6);
-					
+					HBITMAP new_hbitmap = _viv_orientate_hbitmap(_viv_frames[i].hbitmap,counterclockwise ? 8 : 6);
 					if (new_hbitmap)
 					{
 						DeleteObject(_viv_frames[i].hbitmap);
-						
 						_viv_frames[i].hbitmap = new_hbitmap;
 					}
-					
-					// delete mipmaps
+					else
+					{
+						all_ok = 0;
+					}
 					if (_viv_frames[i].mipmap)
 					{
 						_viv_mipmap_free(_viv_frames[i].mipmap);
-						
 						_viv_frames[i].mipmap = NULL;
 					}
 				}
-				
-				temp = _viv_image_wide;
-				_viv_image_wide = _viv_image_high;
-				_viv_image_high = temp;
+				if (all_ok)
+				{
+					temp = _viv_image_wide;
+					_viv_image_wide = _viv_image_high;
+					_viv_image_high = temp;
+				}
 				
 				_viv_view_set(_viv_view_x,_viv_view_y,1);
 				
@@ -10527,7 +10816,7 @@ static void _viv_open_file_location(void)
 					
 		debug_printf("ENTER os_SHOpenFolderAndSelectItems\n");
 		
-					hres = os_SHOpenFolderAndSelectItems(folder_idlist,1,(LPCITEMIDLIST *)&idlist,0);
+					hres = os_SHOpenFolderAndSelectItems(idlist,0,NULL,0);
 					
 		debug_printf("os_SHOpenFolderAndSelectItems %08x\n",hres);
 					if (SUCCEEDED(hres))
@@ -10740,8 +11029,8 @@ static void _viv_options_key_list_sel_change(HWND hwnd,int previous_key_index)
 	
 	index = ListBox_GetCurSel(GetDlgItem(hwnd,IDC_COMMANDS_LIST));
 	
-	ListBox_ResetContent(GetDlgItem(hwnd,IDC_KEYS_LIST));
 	SetWindowRedraw(GetDlgItem(hwnd,IDC_KEYS_LIST),FALSE);
+	ListBox_ResetContent(GetDlgItem(hwnd,IDC_KEYS_LIST));
 	
 	key_count = 0;
 	
@@ -10800,6 +11089,7 @@ static void _viv_options_key_list_sel_change(HWND hwnd,int previous_key_index)
 	}
 
 	SetWindowRedraw(GetDlgItem(hwnd,IDC_KEYS_LIST),TRUE);
+	InvalidateRect(GetDlgItem(hwnd,IDC_KEYS_LIST),NULL,TRUE);
 }
 
 static void _viv_options_remove_key(HWND hwnd)
@@ -10841,7 +11131,7 @@ static INT_PTR CALLBACK _viv_edit_key_proc(HWND hwnd,UINT msg,WPARAM wParam,LPAR
 			WNDPROC last_proc;
 			wchar_t caption_wbuf[STRING_SIZE];
 			
-			string_printf(caption_wbuf,localization_get_string(lParam ? LOCALIZATION_ID_EDIT_KEYBOARD_SHORTCUT_CAPTION : LOCALIZATION_ID_ADD_KEYBOARD_SHORTCUT_CAPTION));
+			string_copy_utf8_string(caption_wbuf,localization_get_string(lParam ? LOCALIZATION_ID_EDIT_KEYBOARD_SHORTCUT_CAPTION : LOCALIZATION_ID_ADD_KEYBOARD_SHORTCUT_CAPTION));
 			SetWindowText(hwnd,caption_wbuf);
 
 			os_SetDlgItemText_localization_id(hwnd,IDC_EDIT_KEYBOARD_SHORTCUT_KEY_STATIC,LOCALIZATION_ID_SHORTCUT_KEY);
@@ -10851,6 +11141,7 @@ static INT_PTR CALLBACK _viv_edit_key_proc(HWND hwnd,UINT msg,WPARAM wParam,LPAR
 
 			os_center_dialog(hwnd);
 
+			ImmAssociateContext(GetDlgItem(hwnd,IDC_EDIT_KEY_EDIT),NULL);
 			last_proc = (WNDPROC)SetWindowLongPtr(GetDlgItem(hwnd,IDC_EDIT_KEY_EDIT),GWLP_WNDPROC,(LONG_PTR)_viv_edit_key_edit_proc);
 			SetWindowLongPtr(GetDlgItem(hwnd,IDC_EDIT_KEY_EDIT),GWLP_USERDATA,(LONG_PTR)last_proc);
 			
@@ -10901,44 +11192,25 @@ static void _viv_options_edit_key(HWND hwnd,int key_index)
 			keyflags = ListBox_GetItemData(GetDlgItem(hwnd,IDC_KEYS_LIST),key_index);
 		}
 		
-		keyflags = DialogBoxParam(os_hinstance,MAKEINTRESOURCE(IDD_EDIT_KEY),hwnd,_viv_edit_key_proc,keyflags);
-
-		_viv_edit_key_remove_currently_used_by(keylist,keyflags);
-
-		if (keyflags)
 		{
-			int command_index;
+			DWORD old_keyflags = keyflags;
+			INT_PTR dlg_ret = DialogBoxParam(os_hinstance,MAKEINTRESOURCE(IDD_EDIT_KEY),hwnd,_viv_edit_key_proc,keyflags);
 
-			command_index = ListBox_GetItemData(GetDlgItem(hwnd,IDC_COMMANDS_LIST),index);
-			
-			if (key_index == LB_ERR)
+			if ((dlg_ret > 0) && (dlg_ret != -1))
 			{
-				// new
-				_viv_key_add(keylist,command_index,keyflags);
-			}
-			else
-			{
-				config_key_t *key;
-				int keyi;
-				
-				// edit
-				key = keylist->start[command_index];
-				keyi = 0;
-				
-				while(key)
+				int command_index;
+				keyflags = (DWORD)dlg_ret;
+				command_index = ListBox_GetItemData(GetDlgItem(hwnd,IDC_COMMANDS_LIST),index);
+
+				if (key_index != LB_ERR)
 				{
-					if (keyi == key_index)
-					{
-						key->key = keyflags;
-						break;
-					}
-				
-					keyi++;
-					key = key->next;
+					_viv_key_remove(keylist,command_index,old_keyflags);
 				}
+
+				_viv_edit_key_remove_currently_used_by(keylist,keyflags);
+				_viv_key_add(keylist,command_index,keyflags);
+				_viv_options_key_list_sel_change(hwnd,key_index);
 			}
-			
-			_viv_options_key_list_sel_change(hwnd,key_index);			
 		}
 	}
 }
@@ -11132,10 +11404,14 @@ static INT_PTR CALLBACK _viv_options_view_proc(HWND hwnd,UINT msg,WPARAM wParam,
 				_viv_update_color_button_bitmap(GetDlgItem(hwnd,IDC_FULLSCREENBACKGROUNDCOLOR_BUTTON));
 				static_wide = os_expand_static_wide(hwnd,IDC_FULLSCREENBACKGROUNDCOLOR_STATIC,static_wide);
 				
-				os_set_dialog_item_x_wide(hwnd,IDC_WINDOWEDBACKGROUNDCOLOR_STATIC,0,static_wide+6);
-				os_set_dialog_item_x_wide(hwnd,IDC_WINDOWEDBACKGROUNDCOLOR_BUTTON,static_wide+6,75);
-				os_set_dialog_item_x_wide(hwnd,IDC_FULLSCREENBACKGROUNDCOLOR_STATIC,0,static_wide+6);
-				os_set_dialog_item_x_wide(hwnd,IDC_FULLSCREENBACKGROUNDCOLOR_BUTTON,static_wide+6,75);
+				{
+					int gap = (6 * os_logical_wide) / 96;
+					int btn_w = (76 * os_logical_wide) / 96;
+					os_set_dialog_item_x_wide(hwnd,IDC_WINDOWEDBACKGROUNDCOLOR_STATIC,0,static_wide+gap);
+					os_set_dialog_item_x_wide(hwnd,IDC_WINDOWEDBACKGROUNDCOLOR_BUTTON,static_wide+gap,btn_w);
+					os_set_dialog_item_x_wide(hwnd,IDC_FULLSCREENBACKGROUNDCOLOR_STATIC,0,static_wide+gap);
+					os_set_dialog_item_x_wide(hwnd,IDC_FULLSCREENBACKGROUNDCOLOR_BUTTON,static_wide+gap,btn_w);
+				}
 			}
 					
 			return FALSE;
@@ -11317,6 +11593,10 @@ static INT_PTR CALLBACK _viv_options_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARA
 					
 					hitem = TreeView_InsertItem(GetDlgItem(hwnd,IDC_TREE1),&tvitem);
 
+					if ((config_options_last_page < 0) || (config_options_last_page >= (int)_VIV_OPTIONS_PAGE_COUNT))
+					{
+						config_options_last_page = 0;
+					}
 					if (i == config_options_last_page) 
 					{
 						TreeView_Select(GetDlgItem(hwnd,IDC_TREE1),hitem,TVGN_CARET);
@@ -11372,6 +11652,7 @@ static INT_PTR CALLBACK _viv_options_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARA
 						general_page = GetDlgItem(hwnd,VIV_ID_OPTIONS_GENERAL);
 						view_page = GetDlgItem(hwnd,VIV_ID_OPTIONS_VIEW);
 						controls_page = GetDlgItem(hwnd,VIV_ID_OPTIONS_CONTROLS);
+						BYTE old_appdata = config_appdata;
 						config_multiple_instances = 0;
 						
 						if (IsDlgButtonChecked(general_page,IDC_APPDATA) == BST_CHECKED) 
@@ -11387,7 +11668,6 @@ static INT_PTR CALLBACK _viv_options_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARA
 							if (config_appdata)
 							{
 								_viv_append_admin_param(params,(const utf8_t *)"noappdata");
-
 								config_appdata = 0;
 							}
 						}
@@ -11413,29 +11693,51 @@ static INT_PTR CALLBACK _viv_options_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARA
 						}
 						
 						
-						for(exti=0;exti<_VIV_ASSOCIATION_COUNT;exti++)
 						{
-							if (IsDlgButtonChecked(general_page,_viv_association_dlg_item_id[exti]) == BST_CHECKED) 
+							int assoc_changed = 0;
+							wchar_t exe_filename[STRING_SIZE];
+							_viv_get_exe_filename(exe_filename);
+
+							for(exti=0;exti<_VIV_ASSOCIATION_COUNT;exti++)
 							{
-								if (!_viv_is_association(_viv_association_extensions[exti]))
+								const char *ext = _viv_association_extensions[exti];
+								if (IsDlgButtonChecked(general_page,_viv_association_dlg_item_id[exti]) == BST_CHECKED) 
 								{
-									_viv_install_association_by_extension(_viv_association_extensions[exti],localization_get_string(_viv_association_description_localization_id_array[exti]),_viv_association_icon_locations[exti]);
+									// Also repair incomplete legacy registrations or stale Applications\...\command paths.
+									if (!_viv_is_association(ext) || !viv_assoc_is_modern_complete(ext,exe_filename))
+									{
+										_viv_install_association_by_extension(ext,localization_get_string(_viv_association_description_localization_id_array[exti]),_viv_association_icon_locations[exti],0);
+										assoc_changed = 1;
+									}
+								}
+								else 
+								{
+									if (_viv_is_association(ext) || viv_assoc_has_any_entry(ext))
+									{
+										_viv_uninstall_association_by_extension(ext,0);
+										assoc_changed = 1;
+									}
 								}
 							}
-							else 
+
+							if (assoc_changed)
 							{
-								if (_viv_is_association(_viv_association_extensions[exti]))
-								{
-									_viv_uninstall_association_by_extension(_viv_association_extensions[exti]);
-								}
+								_viv_assoc_cleanup_app_globals_if_empty(exe_filename);
+								viv_assoc_notify_changed();
 							}
 						}
 						
 						old_shrink_blit_mode = config_shrink_blit_mode;
 						
-						config_left_click_action = ComboBox_GetCurSel(GetDlgItem(controls_page,IDC_LEFTCLICKACTION_COMBOBOX));
-						config_right_click_action = ComboBox_GetCurSel(GetDlgItem(controls_page,IDC_RIGHTCLICKACTION_COMBOBOX));
-						config_mouse_wheel_action = ComboBox_GetCurSel(GetDlgItem(controls_page,IDC_MOUSEWHEELACTION_COMBOBOX));
+						{
+							int sel;
+							sel = ComboBox_GetCurSel(GetDlgItem(controls_page,IDC_LEFTCLICKACTION_COMBOBOX));
+							if (sel != CB_ERR) config_left_click_action = sel;
+							sel = ComboBox_GetCurSel(GetDlgItem(controls_page,IDC_RIGHTCLICKACTION_COMBOBOX));
+							if (sel != CB_ERR) config_right_click_action = sel;
+							sel = ComboBox_GetCurSel(GetDlgItem(controls_page,IDC_MOUSEWHEELACTION_COMBOBOX));
+							if (sel != CB_ERR) config_mouse_wheel_action = sel;
+						}
 						
 						if (ComboBox_GetCurSel(GetDlgItem(view_page,IDC_SHRINK_BLIT_MODE_COMBOBOX)) == 1)
 						{
@@ -11489,11 +11791,17 @@ static INT_PTR CALLBACK _viv_options_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARA
 							InvalidateRect(_viv_hwnd,0,FALSE);
 						}
 
-					config_title_bar_format = ComboBox_GetCurSel(GetDlgItem(view_page,IDC_TITLE_BAR_FORMAT_COMBOBOX));
+					{
+						int sel = ComboBox_GetCurSel(GetDlgItem(view_page,IDC_TITLE_BAR_FORMAT_COMBOBOX));
+						if (sel != CB_ERR) config_title_bar_format = sel;
+					}
 					_viv_update_title();
 
 					config_auto_zoom = IsDlgButtonChecked(view_page,IDC_AUTO_ZOOM) == BST_CHECKED ? 1 : 0;
-					config_auto_zoom_type = ComboBox_GetCurSel(GetDlgItem(view_page,IDC_AUTO_SIZE_WINDOW_COMBOBOX));
+					{
+						int sel = ComboBox_GetCurSel(GetDlgItem(view_page,IDC_AUTO_SIZE_WINDOW_COMBOBOX));
+						if (sel != CB_ERR) config_auto_zoom_type = sel;
+					}
 					config_loop_animations_once = IsDlgButtonChecked(view_page,IDC_LOOP_ANIMATIONS_ONCE_STATIC) == BST_CHECKED ? 1 : 0;
 					config_preload_next = IsDlgButtonChecked(view_page,IDC_PRELOAD_NEXT_IMAGE_STATIC) == BST_CHECKED ? 1 : 0;
 					config_cache_last = IsDlgButtonChecked(view_page,IDC_CACHE_LAST_IMAGE_STATIC) == BST_CHECKED ? 1 : 0;
@@ -11528,7 +11836,10 @@ static INT_PTR CALLBACK _viv_options_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARA
 						
 						_viv_get_exe_filename(exe_filename);
 						
-						os_shell_execute(0,exe_filename,1,NULL,params);
+						if (!os_shell_execute(0,exe_filename,1,NULL,params))
+						{
+							config_appdata = old_appdata;
+						}
 					}
 
 					// save settings to disk						
@@ -11557,299 +11868,75 @@ static void _viv_options(void)
 	_viv_modal_dialog_count--;
 }
 
-// use the default class description, ie: TXT File
-static void _viv_install_association_by_extension(const char *association,const char *description,const char *icon_location)
+static int _viv_exec_wait_exit_code(const wchar_t *filename,const char *verb,const wchar_t *params,DWORD *out_exit_code)
 {
-	HKEY hkey;
-	wchar_t class_name[STRING_SIZE];
-	wchar_t key[STRING_SIZE];
-	wchar_t default_icon[STRING_SIZE];
-	wchar_t dot_association[STRING_SIZE];
-	LONG reg_ret;
-	
-	string_copy_utf8_string(dot_association,(const utf8_t *)".");
-	string_cat_utf8(dot_association,association);
-	
-	// make sure we uninstall old associations first.
-	_viv_uninstall_association_by_extension(association);
+	wchar_t verb_wbuf[STRING_SIZE];
+	SHELLEXECUTEINFOW sei;
 
-	string_copy_utf8_string(class_name,"voidImageViewer");
-	string_cat(class_name,dot_association);
-
-	string_copy_utf8_string(default_icon,"SOFTWARE\\Classes\\voidImageViewer");
-	string_cat(default_icon,dot_association);
-	string_cat_utf8(default_icon,"\\DefaultIcon");
-
-	if (RegCreateKeyExW(HKEY_CURRENT_USER,default_icon,0,0,0,KEY_QUERY_VALUE|KEY_SET_VALUE,0,&hkey,0) == ERROR_SUCCESS)
+	if (out_exit_code) *out_exit_code = 1;
+	os_zero_memory(&sei,sizeof(sei));
+	sei.cbSize = sizeof(sei);
+	sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+	sei.lpFile = filename;
+	sei.lpParameters = params;
+	sei.nShow = SW_SHOWNORMAL;
+	if (verb)
 	{
-		if (icon_location)
-		{
-			wchar_t icon_location_wbuf[STRING_SIZE];
-			
-			string_copy_utf8_string(icon_location_wbuf,icon_location);
-
-			_viv_set_registry_string(hkey,0,icon_location_wbuf);
-		}
-		else
-		{
-			wchar_t filename[STRING_SIZE];
-			wchar_t command[STRING_SIZE];
-
-			_viv_get_exe_filename(filename);
-			
-			string_copy(command,filename);
-
-			string_cat_utf8(command,(const utf8_t *)",0");
-			
-			_viv_set_registry_string(hkey,0,command);
-		}
-			
-		RegCloseKey(hkey);
-	}	
-		
-	string_copy_utf8_string(key,"SOFTWARE\\Classes\\");
-	string_cat(key,class_name);
-	
-	if (RegCreateKeyExW(HKEY_CURRENT_USER,key,0,0,0,KEY_QUERY_VALUE|KEY_SET_VALUE,0,&hkey,0) == ERROR_SUCCESS)
-	{
-		wchar_t description_wbuf[STRING_SIZE];
-		
-		string_copy_utf8_string(description_wbuf,description);
-		
-		_viv_set_registry_string(hkey,0,description_wbuf);
-		
-		RegCloseKey(hkey);
-	}		
-	
-	string_copy_utf8_string(key,"SOFTWARE\\Classes\\");
-	string_cat(key,class_name);
-	string_cat_utf8(key,"\\shell\\open\\command");
-	
-	if (RegCreateKeyExW(HKEY_CURRENT_USER,key,0,0,0,KEY_QUERY_VALUE|KEY_SET_VALUE,0,&hkey,0) == ERROR_SUCCESS)
-	{
-		wchar_t filename[STRING_SIZE];
-		wchar_t command[STRING_SIZE];
-
-		_viv_get_exe_filename(filename);
-		
-		string_copy_utf8_string(command,(const utf8_t *)"\"");
-		string_cat(command,filename);
-		string_cat_utf8(command,(const utf8_t *)"\" \"%1\"");
-		
-		_viv_set_registry_string(hkey,0,command);
-		
-		RegCloseKey(hkey);
+		string_copy_utf8_string(verb_wbuf,verb);
+		sei.lpVerb = verb_wbuf;
 	}
 
-	string_copy_utf8_string(key,"SOFTWARE\\Classes\\");
-	string_cat(key,dot_association);
-	
-	reg_ret = RegCreateKeyExW(HKEY_CURRENT_USER,key,0,0,0,KEY_QUERY_VALUE|KEY_SET_VALUE,0,&hkey,0);
-	if (reg_ret == ERROR_SUCCESS)
+	if (!ShellExecuteExW(&sei))
 	{
-		wchar_t wbuf[STRING_SIZE];
-		
-		if (!_viv_get_registry_string(hkey,(const utf8_t *)"voidImageViewer.Backup",wbuf,STRING_SIZE))
-		{
-			if (!_viv_get_registry_string(hkey,0,wbuf,STRING_SIZE))
-			{
-				*wbuf = 0;
-			}
-			
-			_viv_set_registry_string(hkey,(const utf8_t *)"voidImageViewer.Backup",wbuf);
-		}
+		return 0;
+	}
 
-		_viv_set_registry_string(hkey,0,class_name);
-		
-		RegCloseKey(hkey);
-	}
-	else
+	if (sei.hProcess)
 	{
-		debug_printf("RegCreateKeyExW failed %u\n",reg_ret);
+		DWORD code = 1;
+		WaitForSingleObject(sei.hProcess,INFINITE);
+		if (GetExitCodeProcess(sei.hProcess,&code) && out_exit_code)
+		{
+			*out_exit_code = code;
+		}
+		CloseHandle(sei.hProcess);
 	}
+	else if (out_exit_code)
+	{
+		*out_exit_code = 0;
+	}
+
+	return 1;
 }
 
-static void _viv_uninstall_association_by_extension(const char *association)
+static void _viv_install_association_by_extension(const char *association,const char *description,const char *icon_location,int notify)
 {
-	long reg_ret;
-	HKEY hkey;
-	wchar_t key[STRING_SIZE];
-	
-	string_copy_utf8_string(key,(const utf8_t *)"SOFTWARE\\Classes\\.");
-	string_cat_utf8(key,association);
-	
-	// debug_printf("query %S\n",key);
-	
-	if (RegCreateKeyExW(HKEY_CURRENT_USER,key,0,0,0,KEY_QUERY_VALUE|KEY_SET_VALUE,0,&hkey,0) == ERROR_SUCCESS)
-	{
-		wchar_t wbuf[STRING_SIZE];
-		
-		if (_viv_get_registry_string(hkey,(const utf8_t *)"voidImageViewer.Backup",wbuf,STRING_SIZE))
-		{
-			_viv_set_registry_string(hkey,0,wbuf);
+	wchar_t filename[STRING_SIZE];
 
-			// debug_printf("Delete voidImageViewer.Backup\n");
+	_viv_get_exe_filename(filename);
+	viv_assoc_install_ext(association,description,icon_location,filename,notify);
+}
 
-			reg_ret = RegDeleteValueA(hkey,"voidImageViewer.Backup");
-			if (reg_ret == ERROR_SUCCESS)
-			{
-				// debug_printf("Delete voidImageViewer.Backup OK\n");
-			}
-			else
-			{
-				debug_printf("RegDeleteValueA failed %u\n",reg_ret);
-			}
-		}
+static void _viv_uninstall_association_by_extension(const char *association,int notify)
+{
+	wchar_t filename[STRING_SIZE];
 
-		RegCloseKey(hkey);
-	}
-	
-	string_copy_utf8_string(key,(const utf8_t *)"SOFTWARE\\Classes\\voidImageViewer.");
-	string_cat_utf8(key,association);
-
-	// RegDeleteKey fails on keys that still have subkeys (eg: shell\open\command),
-	// leaving the file association installed. SHDeleteKeyW removes the whole tree
-	// and is declared with the project's _WIN32_IE/_WIN32_WINNT settings.
-	SHDeleteKeyW(HKEY_CURRENT_USER,key);
+	_viv_get_exe_filename(filename);
+	viv_assoc_uninstall_ext(association,filename,notify);
 }
 
 static int _viv_is_association(const char *association)
 {
-	int ret;
-	HKEY hkey;
-	wchar_t class_name[STRING_SIZE];
-	wchar_t key[STRING_SIZE];
-	
-	string_copy_utf8_string(class_name,(const utf8_t *)"voidImageViewer.");
-	string_cat_utf8(class_name,association);
-	
-	ret = 0;
+	wchar_t filename[STRING_SIZE];
 
-	string_copy_utf8_string(key,"SOFTWARE\\Classes\\.");
-	string_cat_utf8(key,association);
-	
-//debug_printf("key %S\n",key);
-	
-	if (RegOpenKeyExW(HKEY_CURRENT_USER,key,0,KEY_QUERY_VALUE,&hkey) == ERROR_SUCCESS)
-	{
-		wchar_t wbuf[STRING_SIZE];
-
-//debug_printf("key OK\n",key);
-
-		if (_viv_get_registry_string(hkey,0,wbuf,STRING_SIZE))
-		{
-//debug_printf("value cmp %S %S\n",wbuf,class_name);
-			if (string_compare(wbuf,class_name) == 0)
-			{
-				ret++;
-			}
-		}
-
-		RegCloseKey(hkey);
-	}
-
-	string_copy_utf8_string(key,"SOFTWARE\\Classes\\");
-	string_cat(key,class_name);
-	string_cat_utf8(key,(const utf8_t *)"\\shell\\open\\command");
-	
-//debug_printf("key %S\n",key);
-	
-	if (RegOpenKeyExW(HKEY_CURRENT_USER,key,0,KEY_QUERY_VALUE,&hkey) == ERROR_SUCCESS)
-	{
-		wchar_t wbuf[STRING_SIZE];
-
-		if (_viv_get_registry_string(hkey,0,wbuf,STRING_SIZE))
-		{
-			wchar_t filename[STRING_SIZE];
-			wchar_t command[STRING_SIZE];
-
-//debug_printf("key OK\n",key);
-
-			_viv_get_exe_filename(filename);
-			
-			string_copy_utf8_string(command,(const utf8_t *)"\"");
-			string_cat(command,filename);
-			string_cat_utf8(command,(const utf8_t *)"\" \"%1\"");
-
-//debug_printf("value cmp %S %S\n",wbuf,command);
-			
-			if (string_compare(wbuf,command) == 0)
-			{
-				ret++;
-			}
-		}
-
-		RegCloseKey(hkey);
-	}
-
-	return ret == 2;
-}
-
-static int _viv_get_registry_string(HKEY hkey,const utf8_t *value,wchar_t *wbuf,int size_in_wchars)
-{
-	wchar_t value_wbuf[STRING_SIZE];
-	wchar_t *value_wp;
-	DWORD cbData;
-	DWORD type;
-	
-	if (value)
-	{
-		string_copy_utf8_string(value_wbuf,value);
-		value_wp = value_wbuf;
-	}
-	else
-	{
-		value_wp = 0;
-	}
-	
-	cbData = size_in_wchars * sizeof(wchar_t);
-	
-	if (RegQueryValueExW(hkey,value_wp,0,&type,(BYTE *)wbuf,&cbData) == ERROR_SUCCESS)
-	{
-		if ((type == REG_SZ) || (type == REG_EXPAND_SZ))
-		{
-			return 1;
-		}
-	}
-	
-	return 0;
-}
-
-static int _viv_set_registry_string(HKEY hkey,const utf8_t *value,const wchar_t *wbuf)
-{
-	wchar_t value_wbuf[STRING_SIZE];
-	wchar_t *value_wp;
-	LONG reg_ret;
-
-	if (value)
-	{
-		string_copy_utf8_string(value_wbuf,value);
-		value_wp = value_wbuf;
-	}
-	else
-	{
-		value_wp = 0;
-	}	
-
-	reg_ret = RegSetValueExW(hkey,value_wp,0,REG_SZ,(BYTE *)wbuf,(string_get_length(wbuf) + 1) * sizeof(wchar_t));
-	if (reg_ret == ERROR_SUCCESS)
-	{
-		return 1;
-	}
-	else
-	{
-		debug_printf("failed to set reg value %u %s %S",reg_ret,value,wbuf);
-	}
-	
-	return 0;
+	_viv_get_exe_filename(filename);
+	return viv_assoc_is_registered(association,filename);
 }
 
 VOID NTAPI _viv_timer_queue_timer_callback(PVOID param,BOOLEAN TimerOrWaitFired)
 {
-	if (!_viv_is_animation_timer_event)
+	if (InterlockedCompareExchange(&_viv_is_animation_timer_event,1,0) == 0)
 	{
-		_viv_is_animation_timer_event = 1;
-		
 		PostMessage(_viv_hwnd,WM_TIMER,VIV_ID_ANIMATION_TIMER,0);
 	}
 }
@@ -12230,13 +12317,11 @@ static void _viv_playlist_rename(const wchar_t *old_filename,const wchar_t *new_
 	d = _viv_playlist_start;
 	while(d)
 	{
-		if (string_compare(d->fd.cFileName,old_filename) == 0)
+		if (StrCmpIW(d->fd.cFileName,old_filename) == 0)
 		{
 			// cFileName 只有 MAX_PATH 个 wchar。用带长度限制的版本复制，
 			// 否则超长的新文件名会越界写坏结构体里的 next/prev 指针。
 			string_copy_with_bufsize(d->fd.cFileName,MAX_PATH,new_filename);
-		
-			break;
 		}
 		
 		d = d->next;
@@ -12327,7 +12412,7 @@ static void _viv_playlist_add_path(const wchar_t *full_path_and_filename)
 		{
 			if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
 			{
-				if (!((string_compare_ascii(fd.cFileName,".") == 0) || (string_compare_ascii(fd.cFileName,"..") == 0)))
+				if ((!(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) && (!((string_compare_ascii(fd.cFileName,".") == 0) || (string_compare_ascii(fd.cFileName,"..") == 0))))
 				{
 					string_copy(buf,full_path_and_filename);
 					string_cat_path_separator(buf);
@@ -12391,19 +12476,12 @@ static void _viv_timer_stop(void)
 	{
 		_viv_is_animation_timer = 0;
 		
-		if ((os_CreateTimerQueueTimer) && (os_DeleteTimerQueueTimer))
+		if (_viv_is_timer_queue_timer && os_DeleteTimerQueueTimer)
 		{
-			if (_viv_is_timer_queue_timer)
-			{
-				os_DeleteTimerQueueTimer(NULL,_viv_timer_queue_timer_handle,NULL);
-				
-				_viv_is_timer_queue_timer = 0;
-			}
+			os_DeleteTimerQueueTimer(NULL,_viv_timer_queue_timer_handle,NULL);
+			_viv_is_timer_queue_timer = 0;
 		}
-		else
-		{
-			KillTimer(_viv_hwnd,VIV_ID_ANIMATION_TIMER);
-		}
+		KillTimer(_viv_hwnd,VIV_ID_ANIMATION_TIMER);
 
 		_viv_update_prevent_sleep();
 	}
@@ -12438,6 +12516,10 @@ static void _viv_timer_resync(void)
 			if (os_CreateTimerQueueTimer(&_viv_timer_queue_timer_handle,NULL,_viv_timer_queue_timer_callback,NULL,frame_delay,frame_delay,0))
 			{
 				_viv_is_timer_queue_timer = 1;
+			}
+			else
+			{
+				SetTimer(_viv_hwnd,VIV_ID_ANIMATION_TIMER,USER_TIMER_MINIMUM,0);
 			}
 			
 			// 周期变了才需要重置计时基准。
@@ -12488,28 +12570,25 @@ static INT_PTR CALLBACK _viv_custom_rate_proc(HWND hwnd,UINT msg,WPARAM wParam,L
 				RECT rect;
 				int wide;
 				
-				os_center_dialog(hwnd);
-				GetClientRect(hwnd,&rect);
-				wide = rect.right - rect.left - 12 - 12;
-
-				os_SetWindowText_localization_id(hwnd,LOCALIZATION_ID_SET_CUSTOM_RATE_CAPTION);
-
-				os_SetDlgItemText_localization_id(hwnd,IDOK,LOCALIZATION_ID_OK_BUTTON);
-				os_SetDlgItemText_localization_id(hwnd,IDCANCEL,LOCALIZATION_ID_CANCEL_BUTTON);
-
-				SetDlgItemInt(hwnd,IDC_CUSTOM_RATE_EDIT,config_slideshow_custom_rate,FALSE);
-
-				os_SetDlgItemText_localization_id(hwnd,IDC_CUSTOM_RATE_STATIC,LOCALIZATION_ID_CUSTOM_RATE_STATIC);
-				static_wide = os_get_static_wide(hwnd,IDC_CUSTOM_RATE_STATIC);
-				os_set_dialog_item_x_wide(hwnd,IDC_CUSTOM_RATE_STATIC,12,static_wide+6);
-	
 				{
+					int margin = (12 * os_logical_wide) / 96;
+					int gap = (6 * os_logical_wide) / 96;
 					int edit_combo_wide;
-					
-					edit_combo_wide = (wide - (static_wide+6) - 6) / 2;
-					
-					os_set_dialog_item_x_wide(hwnd,IDC_CUSTOM_RATE_EDIT,12 + static_wide+6,edit_combo_wide);
-					os_set_dialog_item_x_wide(hwnd,IDC_CUSTOM_RATE_TYPE_COMBOBOX,12 + static_wide+6 + edit_combo_wide + 6,edit_combo_wide);
+					os_center_dialog(hwnd);
+					GetClientRect(hwnd,&rect);
+					wide = rect.right - rect.left - margin * 2;
+					os_SetWindowText_localization_id(hwnd,LOCALIZATION_ID_SET_CUSTOM_RATE_CAPTION);
+					os_SetDlgItemText_localization_id(hwnd,IDOK,LOCALIZATION_ID_OK_BUTTON);
+					os_SetDlgItemText_localization_id(hwnd,IDCANCEL,LOCALIZATION_ID_CANCEL_BUTTON);
+					SetDlgItemInt(hwnd,IDC_CUSTOM_RATE_EDIT,config_slideshow_custom_rate,FALSE);
+					os_SetDlgItemText_localization_id(hwnd,IDC_CUSTOM_RATE_STATIC,LOCALIZATION_ID_CUSTOM_RATE_STATIC);
+					static_wide = os_get_static_wide(hwnd,IDC_CUSTOM_RATE_STATIC);
+					if (static_wide > wide / 2) static_wide = wide / 2;
+					os_set_dialog_item_x_wide(hwnd,IDC_CUSTOM_RATE_STATIC,margin,static_wide + gap);
+					edit_combo_wide = (wide - (static_wide + gap) - gap) / 2;
+					if (edit_combo_wide < (48 * os_logical_wide) / 96) edit_combo_wide = (48 * os_logical_wide) / 96;
+					os_set_dialog_item_x_wide(hwnd,IDC_CUSTOM_RATE_EDIT,margin + static_wide + gap,edit_combo_wide);
+					os_set_dialog_item_x_wide(hwnd,IDC_CUSTOM_RATE_TYPE_COMBOBOX,margin + static_wide + gap + edit_combo_wide + gap,edit_combo_wide);
 				}
 				
 				os_ComboBox_AddString_localization_id(hwnd,IDC_CUSTOM_RATE_TYPE_COMBOBOX,LOCALIZATION_ID_CUSTOM_RATE_MILLISECONDS);
@@ -12526,10 +12605,20 @@ static INT_PTR CALLBACK _viv_custom_rate_proc(HWND hwnd,UINT msg,WPARAM wParam,L
 			switch(LOWORD(wParam))
 			{
 				case IDOK:
-					config_slideshow_custom_rate_type = ComboBox_GetCurSel(GetDlgItem(hwnd,IDC_CUSTOM_RATE_TYPE_COMBOBOX));
-					config_slideshow_custom_rate = GetDlgItemInt(hwnd,IDC_CUSTOM_RATE_EDIT,NULL,FALSE);
+				{
+					BOOL translated = FALSE;
+					UINT val = GetDlgItemInt(hwnd,IDC_CUSTOM_RATE_EDIT,&translated,FALSE);
+					int type_sel = ComboBox_GetCurSel(GetDlgItem(hwnd,IDC_CUSTOM_RATE_TYPE_COMBOBOX));
+					if ((!translated) || (val == 0) || (type_sel == CB_ERR))
+					{
+						MessageBeep(MB_ICONWARNING);
+						break;
+					}
+					config_slideshow_custom_rate_type = (BYTE)type_sel;
+					config_slideshow_custom_rate = (val > 600000U) ? 600000 : (int)val;
 					EndDialog(hwnd,1);
 					break;
+				}
 
 				case IDCANCEL:
 					EndDialog(hwnd,0);
@@ -12540,6 +12629,241 @@ static INT_PTR CALLBACK _viv_custom_rate_proc(HWND hwnd,UINT msg,WPARAM wParam,L
 	}
 	
 	return FALSE;
+}
+
+
+#define _VIV_WM_UPDATE_CHECK_DONE (WM_APP + 51)
+#define _VIV_PROJECT_URL "https://github.com/HaiSeaman/voidImageViewer-i18n"
+
+typedef struct
+{
+	CRITICAL_SECTION cs;
+	volatile LONG refcount;
+	int alive;
+	HWND hwnd;
+} _viv_update_task_t;
+
+static void _viv_update_task_release(_viv_update_task_t *task)
+{
+	if (InterlockedDecrement(&task->refcount) == 0)
+	{
+		DeleteCriticalSection(&task->cs);
+		mem_free(task);
+	}
+}
+
+typedef struct
+{
+	int status;      // 0=up-to-date, 1=update available, -1=network/http error, -2=parse error
+	int error_code;  // HTTP status or WinHTTP GetLastError()
+	wchar_t latest_tag[UPDATE_MAX_TAG_LEN];
+} _viv_update_result_t;
+
+static _viv_update_task_t *_viv_about_update_task = NULL;
+
+static int _viv_update_query_github(_viv_update_result_t *res)
+{
+	HINTERNET hSession = NULL;
+	HINTERNET hConnect = NULL;
+	HINTERNET hRequest = NULL;
+	DWORD status_code = 0;
+	DWORD sz;
+	DWORD tls = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+	DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+	char *buf = NULL;
+	size_t total = 0;
+	size_t cap = 16384;
+	update_release_info_t info;
+	update_version_t local_ver;
+	int parse_ret;
+	wchar_t final_url[512];
+	DWORD final_url_bytes = sizeof(final_url);
+
+	res->status = -1;
+	res->error_code = 0;
+	res->latest_tag[0] = 0;
+
+	hSession = WinHttpOpen(L"voidImageViewer/3.8",
+		WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+		WINHTTP_NO_PROXY_NAME,
+		WINHTTP_NO_PROXY_BYPASS,
+		0);
+	if (!hSession)
+	{
+		// Fallback for Windows 7 where AUTOMATIC_PROXY is unavailable.
+		hSession = WinHttpOpen(L"voidImageViewer/3.8",
+			WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+			WINHTTP_NO_PROXY_NAME,
+			WINHTTP_NO_PROXY_BYPASS,
+			0);
+	}
+	if (!hSession)
+	{
+		res->error_code = (int)GetLastError();
+		goto cleanup;
+	}
+
+	WinHttpSetTimeouts(hSession,8000,8000,10000,10000);
+	WinHttpSetOption(hSession,WINHTTP_OPTION_SECURE_PROTOCOLS,&tls,sizeof(tls));
+
+	hConnect = WinHttpConnect(hSession,L"api.github.com",INTERNET_DEFAULT_HTTPS_PORT,0);
+	if (!hConnect)
+	{
+		res->error_code = (int)GetLastError();
+		goto cleanup;
+	}
+
+	hRequest = WinHttpOpenRequest(hConnect,L"GET",
+		L"/repos/HaiSeaman/voidImageViewer-i18n/releases/latest",
+		NULL,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_SECURE);
+	if (!hRequest)
+	{
+		res->error_code = (int)GetLastError();
+		goto cleanup;
+	}
+
+	WinHttpSetOption(hRequest,WINHTTP_OPTION_REDIRECT_POLICY,&redir,sizeof(redir));
+	WinHttpAddRequestHeaders(hRequest,L"Accept: application/vnd.github+json\r\n",
+		(DWORD)-1L,WINHTTP_ADDREQ_FLAG_ADD|WINHTTP_ADDREQ_FLAG_REPLACE);
+
+	if (!WinHttpSendRequest(hRequest,WINHTTP_NO_ADDITIONAL_HEADERS,0,
+		WINHTTP_NO_REQUEST_DATA,0,0,0) ||
+		!WinHttpReceiveResponse(hRequest,NULL))
+	{
+		res->error_code = (int)GetLastError();
+		goto cleanup;
+	}
+
+	// Refuse any non-HTTPS final URL (covers older Windows without redirect policy option).
+	if (WinHttpQueryOption(hRequest,WINHTTP_OPTION_URL,final_url,&final_url_bytes))
+	{
+		if (StrCmpNIW(final_url,L"https://",8) != 0)
+		{
+			res->error_code = ERROR_WINHTTP_REDIRECT_FAILED;
+			goto cleanup;
+		}
+	}
+
+	sz = sizeof(status_code);
+	if (!WinHttpQueryHeaders(hRequest,
+		WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+		WINHTTP_HEADER_NAME_BY_INDEX,&status_code,&sz,WINHTTP_NO_HEADER_INDEX))
+	{
+		res->error_code = (int)GetLastError();
+		goto cleanup;
+	}
+
+	if (status_code != 200)
+	{
+		res->error_code = (int)status_code;
+		goto cleanup;
+	}
+
+	buf = (char *)mem_alloc(cap + 1);
+	if (!buf)
+	{
+		res->error_code = ERROR_OUTOFMEMORY;
+		goto cleanup;
+	}
+
+	for(;;)
+	{
+		DWORD avail = 0;
+		DWORD got = 0;
+
+		if (!WinHttpQueryDataAvailable(hRequest,&avail))
+		{
+			res->error_code = (int)GetLastError();
+			goto cleanup;
+		}
+		if (avail == 0)
+		{
+			break;
+		}
+		if (total + avail > UPDATE_MAX_JSON_LEN)
+		{
+			res->status = -2;
+			goto cleanup;
+		}
+		if (total + avail > cap)
+		{
+			size_t new_cap = cap * 2;
+			char *nbuf;
+			while(new_cap < total + avail) new_cap *= 2;
+			if (new_cap > UPDATE_MAX_JSON_LEN) new_cap = UPDATE_MAX_JSON_LEN;
+			nbuf = (char *)mem_alloc(new_cap + 1);
+			if (!nbuf)
+			{
+				res->error_code = ERROR_OUTOFMEMORY;
+				goto cleanup;
+			}
+			os_copy_memory(nbuf,buf,(int)total);
+			mem_free(buf);
+			buf = nbuf;
+			cap = new_cap;
+		}
+
+		if (!WinHttpReadData(hRequest,buf + total,avail,&got))
+		{
+			res->error_code = (int)GetLastError();
+			goto cleanup;
+		}
+		if (got == 0)
+		{
+			break;
+		}
+		total += got;
+	}
+	buf[total] = '\0';
+
+	parse_ret = update_parse_github_release(buf,total,&info);
+	if (parse_ret != UPDATE_PARSE_OK)
+	{
+		res->status = -2;
+		goto cleanup;
+	}
+
+	local_ver.part[0] = VERSION_MAJOR;
+	local_ver.part[1] = VERSION_MINOR;
+	local_ver.part[2] = VERSION_REVISION;
+	local_ver.part[3] = VERSION_BUILD;
+
+	string_copy_utf8_string(res->latest_tag,(const utf8_t *)info.tag);
+	res->status = (update_compare_versions(&info.version,&local_ver) > 0) ? 1 : 0;
+
+cleanup:
+	if (buf) mem_free(buf);
+	if (hRequest) WinHttpCloseHandle(hRequest);
+	if (hConnect) WinHttpCloseHandle(hConnect);
+	if (hSession) WinHttpCloseHandle(hSession);
+	return res->status;
+}
+
+static DWORD WINAPI _viv_update_thread_proc(void *param)
+{
+	_viv_update_task_t *task = (_viv_update_task_t *)param;
+	_viv_update_result_t *res = (_viv_update_result_t *)mem_alloc(sizeof(_viv_update_result_t));
+	int posted = 0;
+
+	if (res)
+	{
+		_viv_update_query_github(res);
+
+		EnterCriticalSection(&task->cs);
+		if (task->alive && task->hwnd && IsWindow(task->hwnd))
+		{
+			posted = PostMessageW(task->hwnd,_VIV_WM_UPDATE_CHECK_DONE,0,(LPARAM)res) ? 1 : 0;
+		}
+		LeaveCriticalSection(&task->cs);
+
+		if (!posted)
+		{
+			mem_free(res);
+		}
+	}
+
+	_viv_update_task_release(task);
+	return 0;
 }
 
 static INT_PTR CALLBACK _viv_about_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM lParam)
@@ -12564,21 +12888,26 @@ static INT_PTR CALLBACK _viv_about_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM 
 			
 		case WM_PAINT:
 		{
-			RECT rect;
-			PAINTSTRUCT ps;	
+			RECT rect, btn_rc, fill_rc;
+			PAINTSTRUCT ps;
+			int split_y;
 			GetClientRect(hwnd,&rect);
+			split_y = rect.bottom - (48 * os_logical_high) / 96;
+			if (GetDlgItem(hwnd,IDOK))
+			{
+				GetWindowRect(GetDlgItem(hwnd,IDOK),&btn_rc);
+				MapWindowPoints(NULL,hwnd,(LPPOINT)&btn_rc,2);
+				split_y = btn_rc.top - (8 * os_logical_high) / 96;
+			}
 			BeginPaint(hwnd,&ps);
-			rect.bottom -= (48 * os_logical_high) / 96;
-			FillRect(ps.hdc,&rect,(HBRUSH)GetStockObject(WHITE_BRUSH));
-			rect.top = rect.bottom;
-			rect.bottom++;
-			FillRect(ps.hdc,&rect,(HBRUSH)(COLOR_BTNSHADOW + 1));
-			rect.top = rect.bottom;
-			rect.bottom++;
-			FillRect(ps.hdc,&rect,(HBRUSH)(COLOR_BTNHIGHLIGHT + 1));
-			rect.top = rect.bottom;
-			rect.bottom+=(46 * os_logical_high) / 96;
-			FillRect(ps.hdc,&rect,(HBRUSH)(COLOR_BTNFACE + 1));
+			fill_rc = rect; fill_rc.bottom = split_y;
+			FillRect(ps.hdc,&fill_rc,(HBRUSH)GetStockObject(WHITE_BRUSH));
+			fill_rc.top = split_y; fill_rc.bottom = split_y + 1;
+			FillRect(ps.hdc,&fill_rc,(HBRUSH)(COLOR_BTNSHADOW + 1));
+			fill_rc.top = split_y + 1; fill_rc.bottom = split_y + 2;
+			FillRect(ps.hdc,&fill_rc,(HBRUSH)(COLOR_BTNHIGHLIGHT + 1));
+			fill_rc.top = split_y + 2; fill_rc.bottom = rect.bottom;
+			FillRect(ps.hdc,&fill_rc,(HBRUSH)(COLOR_BTNFACE + 1));
 			EndPaint(hwnd,&ps);
 			break;
 		}
@@ -12595,23 +12924,24 @@ static INT_PTR CALLBACK _viv_about_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM 
 			SetWindowText(hwnd,version_wbuf);
 			os_SetDlgItemText_localization_id(hwnd,IDC_ABOUTTITLE,LOCALIZATION_ID_APP_NAME);
 			os_SetDlgItemText_localization_id(hwnd,IDC_ABOUTVOIDIMAGEVIEWER,LOCALIZATION_ID_APP_NAME);
-			string_printf(version_wbuf,"%d.%d.%d.%d%s %s",VERSION_MAJOR,VERSION_MINOR,VERSION_REVISION,VERSION_BUILD,VERSION_TYPE,VERSION_TARGET_MACHINE);
+			string_printf(version_wbuf,"%d.%d%s %s",VERSION_MAJOR,VERSION_MINOR,VERSION_TYPE,VERSION_TARGET_MACHINE);
 			SetDlgItemText(hwnd,IDC_ABOUTVERSION,version_wbuf);
 			string_printf(version_wbuf,localization_get_string(LOCALIZATION_ID_ABOUT_COPYRIGHT_FORMAT),VERSION_YEAR);
 			SetDlgItemText(hwnd,IDC_ABOUTCOPYRIGHT,version_wbuf);
 			os_SetDlgItemText_localization_id(hwnd,IDC_ABOUTEMAIL,LOCALIZATION_ID_ABOUT_EMAIL);
 			os_SetDlgItemText_localization_id(hwnd,IDC_ABOUTWEBSITE,LOCALIZATION_ID_ABOUT_WEBSITE);
 			// 底部栏最左侧："项目地址"按钮，点击打开本 fork 的 GitHub 仓库
+			os_SetDlgItemText_localization_id(hwnd,IDC_ABOUTUPDATE,LOCALIZATION_ID_UPDATE_CHECK);
 			os_SetDlgItemText_localization_id(hwnd,IDC_ABOUTPROJECT,LOCALIZATION_ID_ABOUT_PROJECT);
 			os_SetDlgItemText_localization_id(hwnd,IDOK,LOCALIZATION_ID_OK_BUTTON);
-			os_SetDlgItemText_localization_id(hwnd,IDCANCEL,LOCALIZATION_ID_CANCEL_BUTTON);
+			_viv_apply_rtl(hwnd);
 			
 			if (!_viv_about_hfont)
 			{
 				hfont = (HFONT)SendMessage(GetDlgItem(hwnd,IDC_ABOUTTITLE),WM_GETFONT,0,0);
 				GetObject(hfont,sizeof(LOGFONT),&lf);
 				
-				lf.lfHeight = 32;
+				lf.lfHeight = -MulDiv(22, os_logical_high, 96);
 				_viv_about_hfont = CreateFontIndirect(&lf);
 			}
 			
@@ -12620,7 +12950,68 @@ static INT_PTR CALLBACK _viv_about_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM 
 			return TRUE;
 		}
 		
+		case _VIV_WM_UPDATE_CHECK_DONE:
+		{
+			_viv_update_result_t *res = (_viv_update_result_t *)lParam;
+			HWND btn = GetDlgItem(hwnd,IDC_ABOUTUPDATE);
+			wchar_t msg_buf[STRING_SIZE];
+			wchar_t title_buf[STRING_SIZE];
+			wchar_t cur_ver[64];
+
+			if (_viv_about_update_task)
+			{
+				_viv_update_task_t *task = _viv_about_update_task;
+				_viv_about_update_task = NULL;
+				_viv_update_task_release(task);
+			}
+			if (btn)
+			{
+				os_SetDlgItemText_localization_id(hwnd,IDC_ABOUTUPDATE,LOCALIZATION_ID_UPDATE_CHECK);
+				EnableWindow(btn,TRUE);
+			}
+			if (res)
+			{
+				string_copy_utf8_string(title_buf,localization_get_string(LOCALIZATION_ID_UPDATE_CHECK));
+				string_printf(cur_ver,"%d.%d",VERSION_MAJOR,VERSION_MINOR);
+				if (res->status == 1)
+				{
+					string_printf(msg_buf,localization_get_string(LOCALIZATION_ID_UPDATE_AVAILABLE_FORMAT),cur_ver,res->latest_tag);
+					if (MessageBoxW(hwnd,msg_buf,title_buf,MB_YESNO | MB_ICONINFORMATION) == IDYES)
+					{
+						ShellExecuteA(_viv_hwnd,"open",_VIV_PROJECT_URL,NULL,NULL,SW_SHOWNORMAL);
+					}
+				}
+				else if (res->status == 0)
+				{
+					string_printf(msg_buf,localization_get_string(LOCALIZATION_ID_UPDATE_UP_TO_DATE_FORMAT),cur_ver);
+					MessageBoxW(hwnd,msg_buf,title_buf,MB_OK | MB_ICONINFORMATION);
+				}
+				else if (res->status == -2)
+				{
+					string_copy_utf8_string(msg_buf,localization_get_string(LOCALIZATION_ID_UPDATE_FAILED_PARSE));
+					MessageBoxW(hwnd,msg_buf,title_buf,MB_OK | MB_ICONWARNING);
+				}
+				else
+				{
+					string_printf(msg_buf,localization_get_string(LOCALIZATION_ID_UPDATE_FAILED_FORMAT),res->error_code);
+					MessageBoxW(hwnd,msg_buf,title_buf,MB_OK | MB_ICONWARNING);
+				}
+				mem_free(res);
+			}
+			return TRUE;
+		}
+
 		case WM_DESTROY:
+			if (_viv_about_update_task)
+			{
+				_viv_update_task_t *task = _viv_about_update_task;
+				_viv_about_update_task = NULL;
+				EnterCriticalSection(&task->cs);
+				task->alive = 0;
+				task->hwnd = NULL;
+				LeaveCriticalSection(&task->cs);
+				_viv_update_task_release(task);
+			}
 			break;
 		
 		case WM_COMMAND:
@@ -12632,10 +13023,45 @@ static INT_PTR CALLBACK _viv_about_proc(HWND hwnd,UINT msg,WPARAM wParam,LPARAM 
 					EndDialog(hwnd,0);
 					break;
 
-				case IDC_ABOUTPROJECT:
+				case IDC_ABOUTUPDATE:
+				{
+					HANDLE hthread;
+					_viv_update_task_t *task;
+					if (_viv_about_update_task)
+					{
+						break;
+					}
+					task = (_viv_update_task_t *)mem_alloc(sizeof(_viv_update_task_t));
+					if (!task)
+					{
+						break;
+					}
+					InitializeCriticalSection(&task->cs);
+					task->refcount = 2;
+					task->alive = 1;
+					task->hwnd = hwnd;
+					_viv_about_update_task = task;
+					EnableWindow(GetDlgItem(hwnd,IDC_ABOUTUPDATE),FALSE);
+					os_SetDlgItemText_localization_id(hwnd,IDC_ABOUTUPDATE,LOCALIZATION_ID_UPDATE_CHECKING);
+					hthread = CreateThread(NULL,0,_viv_update_thread_proc,task,0,NULL);
+					if (hthread)
+					{
+						CloseHandle(hthread);
+					}
+					else
+					{
+						_viv_about_update_task = NULL;
+						DeleteCriticalSection(&task->cs);
+						mem_free(task);
+						os_SetDlgItemText_localization_id(hwnd,IDC_ABOUTUPDATE,LOCALIZATION_ID_UPDATE_CHECK);
+						EnableWindow(GetDlgItem(hwnd,IDC_ABOUTUPDATE),TRUE);
+						MessageBeep(MB_ICONWARNING);
+					}
+					break;
+				}
 
-					// 与菜单"主页/捐赠"命令相同的打开方式（URL 存在语言表里）
-					ShellExecuteA(_viv_hwnd,NULL,localization_get_string(LOCALIZATION_ID_ABOUT_PROJECT_URL),NULL,NULL,SW_SHOWNORMAL);
+				case IDC_ABOUTPROJECT:
+					ShellExecuteA(_viv_hwnd,"open",_VIV_PROJECT_URL,NULL,NULL,SW_SHOWNORMAL);
 					break;
 			}
 
@@ -12756,7 +13182,7 @@ static void _viv_hover_hide_ui(void)
 	int new_client_high;
 	int do_resize_to_image;
 
-	if (_viv_is_fullscreen)
+	if (_viv_is_fullscreen || _viv_is_window_maximized(_viv_hwnd))
 	{
 		return;
 	}
@@ -12830,8 +13256,6 @@ static void _viv_hover_hide_ui(void)
 	// appears to fill the space that was previously chrome).
 	CopyRect(&newrect, &clientrect);
 	AdjustWindowRect(&newrect, newstyle, FALSE);
-	newrect.bottom += 0;  // no status/controls
-
 	GetWindowRect(_viv_hwnd, &windowrect);
 	windowrect.left += newrect.left - oldrect.left;
 	windowrect.top += newrect.top - oldrect.top;
@@ -12839,9 +13263,9 @@ static void _viv_hover_hide_ui(void)
 	windowrect.bottom += newrect.bottom - oldrect.bottom;
 
 	SetWindowLong(_viv_hwnd, GWL_STYLE, newstyle);
-	SetWindowPos(_viv_hwnd, HWND_TOP, windowrect.left, windowrect.top,
+	SetWindowPos(_viv_hwnd, 0, windowrect.left, windowrect.top,
 		windowrect.right - windowrect.left, windowrect.bottom - windowrect.top,
-		SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+		SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS);
 
 	// Now the window is borderless: window rect == client rect.
 	// Additionally shrink the client area to exactly fit the displayed image,
@@ -12922,12 +13346,12 @@ static void _viv_hover_show_ui(void)
 	// around it, keeping the client area fixed.
 	if (_viv_hover_did_resize)
 	{
-		SetWindowPos(_viv_hwnd, HWND_TOP,
+		SetWindowPos(_viv_hwnd, 0,
 			_viv_hover_saved_client_rect.left,
 			_viv_hover_saved_client_rect.top,
 			_viv_hover_saved_client_rect.right - _viv_hover_saved_client_rect.left,
 			_viv_hover_saved_client_rect.bottom - _viv_hover_saved_client_rect.top,
-			SWP_NOACTIVATE | SWP_NOCOPYBITS);
+			SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS);
 		_viv_hover_did_resize = 0;
 	}
 
@@ -13103,6 +13527,7 @@ static void _viv_cap_draw_all(HDC hdc)
 
 	if (!_viv_cap_btns_enabled) return;
 	if (_viv_is_fullscreen) return;
+	if (_viv_is_hover_hide) return;
 	if (!hdc) return;
 
 	GetWindowRect(_viv_hwnd, &wr);
@@ -13181,18 +13606,21 @@ static void _viv_cap_draw_all(HDC hdc)
 		{
 			int cx = (br.left + br.right) / 2;
 			int cy = (br.top + br.bottom) / 2;
-			int icon_size = 10;
+			int icon_size = (10 * os_logical_high) / 96;
+			if (icon_size < 8) icon_size = 8;
 			// 最大化时画"还原"图标（两个重叠方框），否则画"最大化"图标
 			if (i == _VIV_CAP_BTN_MAX && is_maximized)
 			{
-				// 还原图标：画两个错位方框
 				HPEN hpen = CreatePen(PS_SOLID, 1, icon_color);
 				if (hpen)
 				{
+					int o = icon_size / 2;
+					int s = (2 * os_logical_high) / 96;
+					if (s < 2) s = 2;
 					HPEN oldpen = (HPEN)SelectObject(hdc, hpen);
 					HBRUSH oldbr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
-					Rectangle(hdc, cx - 4, cy - 2, cx + 6, cy + 8);
-					Rectangle(hdc, cx - 6, cy - 4, cx + 4, cy + 6);
+					Rectangle(hdc, cx - o + s, cy - o + s, cx + o + s, cy + o + s);
+					Rectangle(hdc, cx - o, cy - o, cx + o, cy + o);
 					SelectObject(hdc, oldpen);
 					SelectObject(hdc, oldbr);
 					DeleteObject(hpen);
@@ -13275,10 +13703,9 @@ static int _viv_cap_get_overlay_band(RECT *band)
 
 	band->left = 0;
 	band->top = wr.top - client_rect.top;
+	if (band->top < 0) band->top = 0;
 	band->right = client_rect.right - client_rect.left;
 	band->bottom = band->top + _VIV_CAP_BTN_H;
-
-	if (band->top < 0) band->top = 0;
 	if (band->right < 0) band->right = 0;
 	if (band->bottom > client_rect.bottom - client_rect.top)
 	{
@@ -13304,6 +13731,7 @@ static void _viv_cap_draw_filename(HDC hdc)
 
 	if (!_viv_cap_btns_enabled) return;
 	if (_viv_is_fullscreen) return;
+	if (_viv_is_hover_hide) return;
 	if (!hdc) return;
 	if ((!_viv_current_fd) || (!*_viv_current_fd->cFileName)) return;
 
@@ -13314,28 +13742,33 @@ static void _viv_cap_draw_filename(HDC hdc)
 	GetClientRect(_viv_hwnd, &client_rect);
 	MapWindowPoints(_viv_hwnd, NULL, (LPPOINT)&client_rect, 2);
 
-	// 条带与按钮绘制同坐标系：客户区顶部 _VIV_CAP_BTN_H 高，
-	// 左缘靠边，右侧止于自绘按钮区左缘（留 8px 间隙）。
-	text_rect.left = 0;
+	// 左缘留 12px 呼吸边距（按 DPI 缩放），右侧止于自绘按钮区左缘（留 8px 间隙）。
+	text_rect.left = (12 * os_logical_wide) / 96;
 	text_rect.top = wr.top - client_rect.top;
-	text_rect.right = (wr.right - _VIV_CAP_BTN_W * _VIV_CAP_BTN_COUNT) - client_rect.left - 8;
+	if (text_rect.top < 0) text_rect.top = 0;
+	text_rect.right = (wr.right - _VIV_CAP_BTN_W * _VIV_CAP_BTN_COUNT) - client_rect.left - ((8 * os_logical_wide) / 96);
 	text_rect.bottom = text_rect.top + _VIV_CAP_BTN_H;
+	if (text_rect.right <= text_rect.left) return;
 
-	// 与系统标题栏一致的字体（自绘按钮风格即模仿标题栏）。
-	ncm.cbSize = sizeof(ncm);
-	if (!SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) return;
-	hfont = CreateFontIndirectW(&ncm.lfCaptionFont);
-	if (!hfont) return;
+	// 缓存标题栏字体，避免每次 WM_PAINT 反复创建销毁。
+	if (!_viv_cap_hfont)
+	{
+		ncm.cbSize = sizeof(ncm);
+		if (!SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) return;
+		_viv_cap_hfont = CreateFontIndirectW(&ncm.lfCaptionFont);
+		if (!_viv_cap_hfont) return;
+	}
+	hfont = _viv_cap_hfont;
 
 	oldfont = (HFONT)SelectObject(hdc, hfont);
 	old_bk = SetBkMode(hdc, TRANSPARENT);
 	SetTextColor(hdc, RGB(255, 255, 255));
 
+	// 保持 DT_LEFT：在 WS_EX_LAYOUTRTL 镜像 DC 下它会自动从物理右侧开始排布，避免双重翻转。
 	DrawTextW(hdc, filename, -1, &text_rect, DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
 
 	SetBkMode(hdc, old_bk);
 	SelectObject(hdc, oldfont);
-	DeleteObject(hfont);
 }
 
 static void _viv_update_frame(void)
@@ -13424,7 +13857,7 @@ static void _viv_update_frame(void)
 	
 		SetWindowLong(_viv_hwnd,GWL_STYLE,newstyle);
 		
-		SetWindowPos(_viv_hwnd,HWND_TOP,windowrect.left,windowrect.top,windowrect.right - windowrect.left,windowrect.bottom - windowrect.top,SWP_FRAMECHANGED|SWP_NOACTIVATE|SWP_NOCOPYBITS);
+		SetWindowPos(_viv_hwnd,0,windowrect.left,windowrect.top,windowrect.right - windowrect.left,windowrect.bottom - windowrect.top,SWP_FRAMECHANGED|SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOCOPYBITS);
 
 		// 无边框改造修复：只要原本是最大化状态，调整完边框后就恢复最大化。
 		// 原来的条件要求同时开启标题栏和粗边框才恢复，在无边框模式下永远不成立，
@@ -13616,6 +14049,11 @@ static void _viv_frame_skip(int size)
 				_viv_frame_position--;
 				if (_viv_frame_position < 0)
 				{
+					if (_viv_frame_loaded_count <= 0)
+					{
+						_viv_frame_position = 0;
+						break;
+					}
 					_viv_frame_position = _viv_frame_loaded_count - 1;
 				}
 				
@@ -13724,10 +14162,20 @@ static int _viv_webp_info_proc(_viv_webp_t *viv_webp,DWORD frame_count,DWORD wid
 	viv_webp->has_alpha = has_alpha;
 	viv_webp->frame_count = frame_count;
 
-	// 显示尺寸默认等于画布尺寸。orientation 在 _viv_webp_frame_proc 里
-	// 首次用到时再按需交换一次（5-8 需要），此后再不改动。
-	viv_webp->display_wide = wide;
-	viv_webp->display_high = high;
+	// 复用 500MB 动画内存安全阀：超大 WebP 动图按 2^shift 等比缩小。
+	viv_webp->downscale_shift = _viv_animation_downscale_shift(frame_count,(int)wide,(int)high);
+	if (viv_webp->downscale_shift > 0)
+	{
+		viv_webp->display_wide = wide >> viv_webp->downscale_shift;
+		viv_webp->display_high = high >> viv_webp->downscale_shift;
+		if (!viv_webp->display_wide) viv_webp->display_wide = 1;
+		if (!viv_webp->display_high) viv_webp->display_high = 1;
+	}
+	else
+	{
+		viv_webp->display_wide = wide;
+		viv_webp->display_high = high;
+	}
 
 	viv_webp->screen_hdc = GetDC(NULL);
 	if (viv_webp->screen_hdc)
@@ -13891,6 +14339,37 @@ static int _viv_webp_frame_proc(_viv_webp_t *viv_webp,BYTE *pixels,int delay)
 
 			SetDIBits(viv_webp->mem_hdc,hbitmap,0,viv_webp->high,pixels,&bmi,DIB_RGB_COLORS);
 
+			if (viv_webp->downscale_shift > 0)
+			{
+				DWORD scaled_w = viv_webp->wide >> viv_webp->downscale_shift;
+				DWORD scaled_h = viv_webp->high >> viv_webp->downscale_shift;
+				HBITMAP scaled_bmp;
+				if (!scaled_w) scaled_w = 1;
+				if (!scaled_h) scaled_h = 1;
+				scaled_bmp = CreateCompatibleBitmap(viv_webp->screen_hdc,(int)scaled_w,(int)scaled_h);
+				if (scaled_bmp)
+				{
+					HDC dst_dc = CreateCompatibleDC(viv_webp->screen_hdc);
+					if (dst_dc)
+					{
+						HGDIOBJ old_src = SelectObject(viv_webp->mem_hdc,hbitmap);
+						HGDIOBJ old_dst = SelectObject(dst_dc,scaled_bmp);
+						SetStretchBltMode(dst_dc,HALFTONE);
+						SetBrushOrgEx(dst_dc,0,0,NULL);
+						StretchBlt(dst_dc,0,0,(int)scaled_w,(int)scaled_h,viv_webp->mem_hdc,0,0,(int)viv_webp->wide,(int)viv_webp->high,SRCCOPY);
+						SelectObject(dst_dc,old_dst);
+						SelectObject(viv_webp->mem_hdc,old_src);
+						DeleteDC(dst_dc);
+						DeleteObject(hbitmap);
+						hbitmap = scaled_bmp;
+					}
+					else
+					{
+						DeleteObject(scaled_bmp);
+					}
+				}
+			}
+
 			if (viv_webp->orientation > 1)
 			{
 				HBITMAP new_hbitmap;
@@ -13973,11 +14452,15 @@ static DWORD WINAPI _viv_load_image_thread_proc(void *param)
 
 	tickstart = GetTickCount();
 	
+	int com_ok = 0;
 	{
 		HRESULT hr_com;
 		hr_com = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);
-		// non-fatal: GDI+ and the stream APIs still work if COM init fails.
-		if ((hr_com != S_OK) && (hr_com != S_FALSE))
+		if ((hr_com == S_OK) || (hr_com == S_FALSE))
+		{
+			com_ok = 1;
+		}
+		else
 		{
 			debug_printf("load thread CoInitializeEx failed %08x\n",hr_com);
 		}
@@ -14200,9 +14683,11 @@ static DWORD WINAPI _viv_load_image_thread_proc(void *param)
 							{
 								os_PropertyItem_t *frame_delay;
 								SIZE_T frame_delay_size;
+								GUID frame_dim;
 								
 								frame_delay = NULL;
 								frame_delay_size = 0;
+								frame_dim = _viv_FrameDimensionTime;
 								
 								//Now we should get the identifiers for the frame dimensions 
 								{
@@ -14212,13 +14697,9 @@ static DWORD WINAPI _viv_load_image_thread_proc(void *param)
 									
 									if (os_GdipImageGetFrameDimensionsList(image,DimensionIDs,count) == 0)
 									{
-										//For gif image , we only care about animation set#0
-										WCHAR strGuid[39];
-										
-										StringFromGUID2(&DimensionIDs[0], strGuid, 39);
-										
-										os_GdipImageGetFrameCount(image,&DimensionIDs[0],&first_frame.frame_count);
-
+										// 保存实际维度（多页 TIFF / 多分辨率 ICO 不是 Time 维度）。
+										frame_dim = DimensionIDs[0];
+										os_GdipImageGetFrameCount(image,&frame_dim,&first_frame.frame_count);
 									}
 
 									mem_free(DimensionIDs);
@@ -14232,13 +14713,19 @@ static DWORD WINAPI _viv_load_image_thread_proc(void *param)
 									// PropertyTagFrameDelay 0x5100
 									// some multi-frame formats (multi-page tiff, multi-frame ico) don't have this property.
 									size = 0;
-									if ((os_GdipGetPropertyItemSize(image,0x5100,&size) == 0) && (size > 0))
+									if ((os_GdipGetPropertyItemSize(image,0x5100,&size) == 0) && (size >= sizeof(os_PropertyItem_t)))
 									{
 										frame_delay = (os_PropertyItem_t *)mem_alloc(size);
-										frame_delay_size = size;
-										
-										// PropertyTagFrameDelay 0x5100
-										os_GdipGetPropertyItem(image,0x5100,size,frame_delay);
+										os_zero_memory(frame_delay,(int)size);
+										if (os_GdipGetPropertyItem(image,0x5100,size,frame_delay) == 0)
+										{
+											frame_delay_size = size;
+										}
+										else
+										{
+											mem_free(frame_delay);
+											frame_delay = NULL;
+										}
 									}
 									
 									// 内存安全阀：多帧动画会把每一帧都解码成原图尺寸的 32bpp
@@ -14311,7 +14798,7 @@ static DWORD WINAPI _viv_load_image_thread_proc(void *param)
 													
 													last_hbitmap = SelectObject(mem_hdc,hbitmap);
 													
-													os_GdipImageSelectActiveFrame(image,&_viv_FrameDimensionTime,i);
+													os_GdipImageSelectActiveFrame(image,&frame_dim,i);
 
 													os_GdipGetImageFlags(image,&image_flags);
 													
@@ -14368,6 +14855,9 @@ static DWORD WINAPI _viv_load_image_thread_proc(void *param)
 														}
 													}
 
+													// 必须先将 hbitmap 从 DC 卸下，才能安全调用 GetDIBits/DeleteObject。
+													SelectObject(mem_hdc,last_hbitmap);
+
 													if (orientation > 1)
 													{
 														HBITMAP new_hbitmap;
@@ -14379,8 +14869,6 @@ static DWORD WINAPI _viv_load_image_thread_proc(void *param)
 															hbitmap = new_hbitmap;
 														}
 													}
-													
-													SelectObject(mem_hdc,last_hbitmap);
 												
 													if (i)
 													{
@@ -14394,7 +14882,7 @@ static DWORD WINAPI _viv_load_image_thread_proc(void *param)
 														
 														// therube: we are accessing bad data here for some images.
 														// just use a value of 0 for bad data.
-														if (!_viv_safe_copy_data(frame_delay,frame_delay_size,&(((UINT *)frame_delay[0].value)[i]),&frame_data_value,sizeof(UINT)))
+														if ((!frame_delay) || (!frame_delay[0].value) || (!_viv_safe_copy_data(frame_delay,frame_delay_size,&(((UINT *)frame_delay[0].value)[i]),&frame_data_value,sizeof(UINT))))
 														{
 															frame_data_value = 0;
 														}
@@ -14424,7 +14912,7 @@ static DWORD WINAPI _viv_load_image_thread_proc(void *param)
 														{
 															// therube: we are accessing bad data here for some images.
 															// just use a value of 0 for bad data.
-															if (!_viv_safe_copy_data(frame_delay,frame_delay_size,&(((UINT *)frame_delay[0].value)[i]),&frame_data_value,sizeof(UINT)))
+															if ((!frame_delay) || (!frame_delay[0].value) || (!_viv_safe_copy_data(frame_delay,frame_delay_size,&(((UINT *)frame_delay[0].value)[i]),&frame_data_value,sizeof(UINT))))
 															{
 																frame_data_value = 0;
 															}
@@ -14478,6 +14966,7 @@ static DWORD WINAPI _viv_load_image_thread_proc(void *param)
 				viv_webp.frame_index = 0;
 				viv_webp.last_delay = 0;
 				viv_webp.orientation = orientation;
+				viv_webp.downscale_shift = 0;
 				
 				if (webp_load(stream,&viv_webp,_viv_webp_info_proc,_viv_webp_frame_proc))
 				{
@@ -14594,7 +15083,10 @@ static DWORD WINAPI _viv_load_image_thread_proc(void *param)
 
 	_viv_reply_add(ret ? _VIV_REPLY_LOAD_IMAGE_COMPLETE : _VIV_REPLY_LOAD_IMAGE_FAILED,0,0);
 	
-	CoUninitialize();
+	if (com_ok)
+	{
+		CoUninitialize();
+	}
 	
 	debug_printf("loaded in %f seconds\n",(double)(GetTickCount()-tickstart) * 0.001);
 
@@ -14675,16 +15167,16 @@ static _viv_reply_t *_viv_reply_add(DWORD type,DWORD size,void *data)
 			// The window is gone (or the message queue is full). Nobody will
 			// ever consume this reply, so take it back and free it now to
 			// avoid leaking the entry (and any bitmap resources it owns).
+			int found = 0;
 			EnterCriticalSection(&_viv_cs);
 			
 			if (_viv_reply_start == e)
 			{
 				_viv_reply_start = e->next;
+				found = 1;
 			}
 			else
 			{
-				// e is always the last element when is_first is set, but scan
-				// the list defensively in case of an earlier partial failure.
 				_viv_reply_t *prev_e;
 				prev_e = _viv_reply_start;
 				while((prev_e) && (prev_e->next != e))
@@ -14694,17 +15186,22 @@ static _viv_reply_t *_viv_reply_add(DWORD type,DWORD size,void *data)
 				if (prev_e)
 				{
 					prev_e->next = e->next;
+					found = 1;
 				}
 			}
 			
-			if (_viv_reply_last == e)
+			if (found && (_viv_reply_last == e))
 			{
 				_viv_reply_last = _viv_reply_start;
 			}
 			
 			LeaveCriticalSection(&_viv_cs);
 			
-			_viv_reply_free(e);
+			// 只有仍在链表中摘除成功才释放，防与 _viv_reply_clear_all 竞态双释放。
+			if (found)
+			{
+				_viv_reply_free(e);
+			}
 			
 			return NULL;
 		}
@@ -15112,11 +15609,11 @@ static void _viv_status_update(void)
 			parti = 0;
 			part_wide = (rect.right - rect.left) - dimension_wide - frame_wide - preload_wide - pixel_pos_wide - pixel_rgb_wide;
 
-			part_array[parti] = part_wide;
-			if (part_array[parti] < 0)
+			if (part_wide < 0)
 			{
-				part_array[parti] = 0;
+				part_wide = 0;
 			}
+			part_array[parti] = part_wide;
 			parti++;
 		
 			if (*preload_buf)
@@ -15126,14 +15623,14 @@ static void _viv_status_update(void)
 				parti++;
 			}
 			
-			if (pixel_pos_buf)
+			if (*pixel_pos_buf)
 			{
 				part_wide += pixel_pos_wide;
 				part_array[parti] = part_wide;
 				parti++;
 			}
 			
-			if (pixel_rgb_buf)
+			if (*pixel_rgb_buf)
 			{
 				part_wide += pixel_rgb_wide;
 				part_array[parti] = part_wide;
@@ -15531,29 +16028,18 @@ static void _viv_status_update_temp_pos_zoom(void)
 	double x;
 	double y;
 	
-	x = (double)((_viv_dst_pos_x - 500) / 500.0f);
-	
-	if (x < 0)
 	{
-		x -= 0.0005;
+		double ratio = 0.0;
+		double denom;
+		x = (double)(_viv_dst_pos_x - 500) / 500.0;
+		y = (double)(_viv_dst_pos_y - 500) / 500.0;
+		denom = (double)_viv_dst_zoom_values[_viv_dst_zoom_y_pos] * (double)_viv_image_high;
+		if ((_viv_image_wide > 0) && (_viv_image_high > 0) && (denom > 0.0))
+		{
+			ratio = ((double)_viv_dst_zoom_values[_viv_dst_zoom_x_pos] * (double)_viv_image_wide) / denom;
+		}
+		string_printf(wbuf,localization_get_string(LOCALIZATION_ID_STATUS_BAR_POS_ZOOM_FORMAT),x,y,(double)_viv_dst_zoom_values[_viv_dst_zoom_x_pos],(double)_viv_dst_zoom_values[_viv_dst_zoom_y_pos],ratio);
 	}
-	else
-	{	
-		x += 0.0005;
-	}
-
-	y = (float)((_viv_dst_pos_y - 500) / 500.0f);
-	
-	if (y < 0)
-	{
-		y -= 0.0005;
-	}
-	else
-	{	
-		y += 0.0005;
-	}
-
-	string_printf(wbuf,localization_get_string(LOCALIZATION_ID_STATUS_BAR_POS_ZOOM_FORMAT),x,y,(float)_viv_dst_zoom_values[_viv_dst_zoom_x_pos],(float)_viv_dst_zoom_values[_viv_dst_zoom_y_pos],(_viv_dst_zoom_values[_viv_dst_zoom_x_pos] * (float)_viv_image_wide) / (_viv_dst_zoom_values[_viv_dst_zoom_y_pos] * (float)_viv_image_high));
 			
 	_viv_status_set_temp_text(wbuf);
 }
@@ -15599,7 +16085,7 @@ static void _viv_status_update_slideshow_rate(void)
 	{
 		// In animation-duration mode, the actual per-image duration varies
 		// with each image, so just show the mode name in the status bar.
-		string_printf(wbuf,localization_get_string(LOCALIZATION_ID_STATUS_BAR_ANIMATION_DURATION));
+		string_copy_utf8_string(wbuf,localization_get_string(LOCALIZATION_ID_STATUS_BAR_ANIMATION_DURATION));
 
 		_viv_status_set_temp_text(wbuf);
 
@@ -15681,26 +16167,41 @@ static void _viv_command_line_options(void)
 static void _viv_install_association(DWORD flags)
 {
 	int i;
+	int changed = 0;
 	
 	for(i=0;i<_VIV_ASSOCIATION_COUNT;i++)
 	{
 		if (flags & (1 << i))
 		{
-			_viv_install_association_by_extension(_viv_association_extensions[i],localization_get_string(_viv_association_description_localization_id_array[i]),_viv_association_icon_locations[i]);
+			_viv_install_association_by_extension(_viv_association_extensions[i],localization_get_string(_viv_association_description_localization_id_array[i]),_viv_association_icon_locations[i],0);
+			changed = 1;
 		}
+	}
+	if (changed)
+	{
+		viv_assoc_notify_changed();
 	}
 }
 
 static void _viv_uninstall_association(DWORD flags)
 {
 	int i;
+	int changed = 0;
 	
 	for(i=0;i<_VIV_ASSOCIATION_COUNT;i++)
 	{
-		if (flags & 1 << i)
+		if (flags & (1 << i))
 		{
-			_viv_uninstall_association_by_extension(_viv_association_extensions[i]);
+			_viv_uninstall_association_by_extension(_viv_association_extensions[i],0);
+			changed = 1;
 		}
+	}
+	if (changed)
+	{
+		wchar_t filename[STRING_SIZE];
+		_viv_get_exe_filename(filename);
+		_viv_assoc_cleanup_app_globals_if_empty(filename);
+		viv_assoc_notify_changed();
 	}
 }
 
@@ -15942,6 +16443,31 @@ int viv_menu_name_to_ini_name(utf8_t *buf,int command_index)
 		{
 			if (!(_viv_commands[command_index].flags & MF_DELETE))
 			{
+				// 为多语言菜单项提供固定 ASCII 键名，避免非 ASCII 字符被丢弃导致 4 项撞车。
+				const char *fixed_key = NULL;
+				switch(_viv_commands[command_index].command_id)
+				{
+					case VIV_ID_LANGUAGE_AUTO:               fixed_key = "view_language_auto_keys"; break;
+					case VIV_ID_LANGUAGE_ENGLISH:            fixed_key = "view_language_en_us_keys"; break;
+					case VIV_ID_LANGUAGE_CHINESE_SIMPLIFIED: fixed_key = "view_language_zh_cn_keys"; break;
+					case VIV_ID_LANGUAGE_JAPANESE:           fixed_key = "view_language_ja_keys"; break;
+					case VIV_ID_LANGUAGE_KOREAN:             fixed_key = "view_language_ko_keys"; break;
+					case VIV_ID_LANGUAGE_FRENCH:             fixed_key = "view_language_fr_keys"; break;
+					case VIV_ID_LANGUAGE_GERMAN:             fixed_key = "view_language_de_keys"; break;
+					case VIV_ID_LANGUAGE_SPANISH:            fixed_key = "view_language_es_keys"; break;
+					case VIV_ID_LANGUAGE_PORTUGUESE:         fixed_key = "view_language_pt_keys"; break;
+					case VIV_ID_LANGUAGE_ITALIAN:            fixed_key = "view_language_it_keys"; break;
+					case VIV_ID_LANGUAGE_ARABIC:             fixed_key = "view_language_ar_keys"; break;
+				}
+				if (fixed_key)
+				{
+					utf8_t *d = buf;
+					while(*fixed_key) { *d++ = (utf8_t)*fixed_key++; }
+					*d = 0;
+					return 1;
+				}
+
+				{
 				utf8_t *d;
 				const utf8_t *p;
 				
@@ -15973,6 +16499,7 @@ int viv_menu_name_to_ini_name(utf8_t *buf,int command_index)
 				*d = 0;
 				
 				return 1;
+				}
 			}
 		}
 	}
@@ -16142,6 +16669,12 @@ static void _viv_strip_menu_accelerators(wchar_t *text)
 
 		if (r[0] == L'&')
 		{
+			if (r[1] == L'&')
+			{
+				*w++ = L'&';
+				r += 2;
+				continue;
+			}
 			r++;
 			continue;
 		}
@@ -16236,9 +16769,11 @@ static HMENU _viv_create_menu(void)
 							if (_viv_key_list->start[key_command_index])
 							{
 								_viv_get_key_text(key_text,_viv_key_list->start[key_command_index]->key);
-								
-								string_cat_utf8(text_wbuf,(const utf8_t *)"\t");
-								string_cat(text_wbuf,key_text);
+								if (*key_text)
+								{
+									string_cat_utf8(text_wbuf,(const utf8_t *)"\t");
+									string_cat(text_wbuf,key_text);
+								}
 							}
 						}
 						
@@ -16541,32 +17076,38 @@ static void _viv_edit_key_remove_currently_used_by(_viv_key_list_t *keylist,DWOR
 //FIXME: we should check for the process name voidImageViewer.exe rather than the window class name. -be careful when uninstalling as the non-admin process will be waiting for the admin process to exit.
 static void _viv_close_existing_process(void)
 {
-	for(;;)
+	int tries;
+	DWORD self_pid = GetCurrentProcessId();
+	for(tries=0;tries<10;tries++)
 	{
 		HWND hwnd;
+		DWORD process_id;
+		HANDLE process_handle;
+		DWORD_PTR msg_res = 0;
 		
 		hwnd = FindWindowA("VOIDIMAGEVIEWER",0);
-		if (hwnd)
+		if (!hwnd)
 		{
-			DWORD process_id;
-			HANDLE process_handle;
-			
-			GetWindowThreadProcessId(hwnd,&process_id);
-			
-			process_handle = OpenProcess(SYNCHRONIZE,FALSE,process_id);
+			break;
+		}
 
-			SendMessage(hwnd,WM_CLOSE,0,0);
-			
-			if (process_handle)
-			{
-				WaitForSingleObject(process_handle,INFINITE);
-			
-				CloseHandle(process_handle);
-			}
+		process_id = 0;
+		GetWindowThreadProcessId(hwnd,&process_id);
+		if ((!process_id) || (process_id == self_pid))
+		{
+			break;
+		}
+		
+		process_handle = OpenProcess(SYNCHRONIZE,FALSE,process_id);
+		SendMessageTimeoutA(hwnd,WM_CLOSE,0,0,SMTO_ABORTIFHUNG,5000,&msg_res);
+		
+		if (process_handle)
+		{
+			WaitForSingleObject(process_handle,5000);
+			CloseHandle(process_handle);
 		}
 		else
 		{
-			// no window open
 			break;
 		}
 	}
@@ -16679,6 +17220,10 @@ static void _viv_install_copy_file(const wchar_t *install_path,const wchar_t *te
 	
 	string_path_combine_utf8(dst_wbuf,install_path,filename);
 	string_path_combine_utf8(src_wbuf,temp_path,filename);
+	if (StrCmpIW(src_wbuf,dst_wbuf) == 0)
+	{
+		return;
+	}
 	
 	if (!CopyFile(src_wbuf,dst_wbuf,FALSE))
 	{
@@ -16744,7 +17289,11 @@ static void _viv_shuffle_playlist(void)
 				int j;
 				_viv_playlist_t *tmp;
 				
-				j = i + rand() % (_viv_playlist_count - i);
+				{
+					unsigned int span = (unsigned int)(_viv_playlist_count - i);
+					unsigned int r32 = ((unsigned int)rand() << 15) ^ (unsigned int)rand();
+					j = i + (int)(r32 % span);
+				}
 				
 				tmp = _viv_playlist_shuffle_indexes[i];
 				_viv_playlist_shuffle_indexes[i] = _viv_playlist_shuffle_indexes[j];
@@ -16777,27 +17326,26 @@ static void _viv_jumpto_on_size(HWND hwnd)
 	button_wide = rect.right - rect.left;
 	button_high = rect.bottom - rect.top;
 
-	edge = (12 * os_logical_high) / 96;
-	y = edge;
-
-	SetWindowPos(GetDlgItem(hwnd,IDC_JUMPTO_EDIT),0,edge,y,wide-edge-edge,edit_high,SWP_NOACTIVATE|SWP_NOZORDER);
-
-	y += edit_high + (6 * os_logical_high) / 96;
-
-	high -= button_high + edge;
-
-	list_high = (high - y) - edge;
-	if (list_high < 0)
 	{
-		list_high = 0;
+		int cancel_wide, list_wide, gap_x;
+		RECT cancel_rc;
+		GetWindowRect(GetDlgItem(hwnd,IDCANCEL),&cancel_rc);
+		cancel_wide = cancel_rc.right - cancel_rc.left;
+		edge = (12 * os_logical_wide) / 96;
+		gap_x = (8 * os_logical_wide) / 96;
+		y = (12 * os_logical_high) / 96;
+		list_wide = wide - edge * 2;
+		if (list_wide < 20) list_wide = 20;
+		SetWindowPos(GetDlgItem(hwnd,IDC_JUMPTO_EDIT),0,edge,y,list_wide,edit_high,SWP_NOACTIVATE|SWP_NOZORDER);
+		y += edit_high + (6 * os_logical_high) / 96;
+		high -= button_high + (12 * os_logical_high) / 96;
+		list_high = (high - y) - (12 * os_logical_high) / 96;
+		if (list_high < 0) list_high = 0;
+		SetWindowPos(GetDlgItem(hwnd,IDC_JUMPTO_LIST),0,edge,y,list_wide,list_high,SWP_NOACTIVATE|SWP_NOZORDER);
+		y += list_high + (12 * os_logical_high) / 96;
+		SetWindowPos(GetDlgItem(hwnd,IDCANCEL),0,wide - edge - cancel_wide,y,cancel_wide,button_high,SWP_NOACTIVATE|SWP_NOZORDER);
+		SetWindowPos(GetDlgItem(hwnd,IDOK),0,wide - edge - cancel_wide - gap_x - button_wide,y,button_wide,button_high,SWP_NOACTIVATE|SWP_NOZORDER);
 	}
-
-	SetWindowPos(GetDlgItem(hwnd,IDC_JUMPTO_LIST),0,edge,y,wide-edge-edge,list_high,SWP_NOACTIVATE|SWP_NOZORDER);
-
-	y += list_high + edge;
-
-	SetWindowPos(GetDlgItem(hwnd,IDOK),0,wide - edge - button_wide - edge - button_wide,y,button_wide,button_high,SWP_NOACTIVATE|SWP_NOZORDER);
-	SetWindowPos(GetDlgItem(hwnd,IDCANCEL),0,wide - edge - button_wide,y,button_wide,button_high,SWP_NOACTIVATE|SWP_NOZORDER);
 }
 
 static void _viv_jumpto_on_search(HWND hwnd)
@@ -16863,6 +17411,7 @@ static void _viv_jumpto_on_search(HWND hwnd)
 	ListBox_SetCurSel(GetDlgItem(hwnd,IDC_JUMPTO_LIST),0);
 	
 	SendDlgItemMessage(hwnd,IDC_JUMPTO_LIST,WM_SETREDRAW,TRUE,0);
+	InvalidateRect(GetDlgItem(hwnd,IDC_JUMPTO_LIST),NULL,TRUE);
 }
 
 static void _viv_jumpto_open_sel(HWND hwnd)
@@ -17064,6 +17613,11 @@ static void _viv_show_jumpto(void)
 	
 	if (dialog_hwnd)
 	{
+		if (_viv_is_hover_hide)
+		{
+			_viv_hover_show_ui();
+		}
+		_viv_modal_dialog_count++;
 		ShowWindow(dialog_hwnd,SW_SHOW);
 		EnableWindow(_viv_hwnd,FALSE);
 
@@ -17073,6 +17627,7 @@ static void _viv_show_jumpto(void)
 			
 			if (!GetMessageW(&msg,NULL,0,0))
 			{
+				PostQuitMessage((int)msg.wParam);
 				break;
 			}
 			
@@ -17160,6 +17715,7 @@ static void _viv_show_jumpto(void)
 		
 		EnableWindow(_viv_hwnd,TRUE);
 		DestroyWindow(dialog_hwnd);
+		_viv_modal_dialog_count--;
 	}
 }
 
@@ -17271,6 +17827,10 @@ static int _viv_send_everything_search(HWND hwnd,int add,int randomize,const wch
 	if (randomize)
 	{	
 		// add is ignored in this case.
+		if (_viv_random)
+		{
+			mem_free(_viv_random);
+		}
 		_viv_random = string_alloc(search);
 
 		_viv_random_tot_results = 0xffffffff;
@@ -17514,7 +18074,12 @@ static HBITMAP _viv_orientate_hbitmap(HBITMAP hbitmap,int orientation)
 	
 	ret_hbitmap = 0;
 	
-	if (GetObject(hbitmap,sizeof(BITMAP),&bitmap))
+	if ((orientation < 2) || (orientation > 8))
+	{
+		return 0;
+	}
+
+	if (GetObject(hbitmap,sizeof(BITMAP),&bitmap) && (bitmap.bmWidth > 0) && (bitmap.bmHeight > 0))
 	{
 		HDC screen_hdc;
 		
@@ -17577,7 +18142,7 @@ static HBITMAP _viv_orientate_hbitmap(HBITMAP hbitmap,int orientation)
 						new_pixels = NULL;
 					}
 				
-					if (old_pixels && new_pixels && GetDIBits(mem_hdc,hbitmap,0,bitmap.bmHeight,old_pixels,(BITMAPINFO *)&bi,DIB_RGB_COLORS))
+					if (old_pixels && new_pixels && (GetDIBits(mem_hdc,hbitmap,0,bitmap.bmHeight,old_pixels,(BITMAPINFO *)&bi,DIB_RGB_COLORS) == bitmap.bmHeight))
 					{
 						int y;
 
@@ -17749,8 +18314,10 @@ static void _viv_do_mousewheel_action(int action,int delta,int x,int y)
 		__int64 new_cursor_x;
 		__int64 new_cursor_y;
 		int old_zoom_pos;
+		BYTE old_1to1;
 		
 		old_zoom_pos = _viv_zoom_pos;
+		old_1to1 = _viv_1to1;
 		
 		GetClientRect(_viv_hwnd,&rect);
 		wide = rect.right - rect.left;
@@ -17818,7 +18385,7 @@ static void _viv_do_mousewheel_action(int action,int delta,int x,int y)
 		if (_viv_zoom_pos < 0) _viv_zoom_pos = 0;
 		if (_viv_zoom_pos > _VIV_ZOOM_MAX-1) _viv_zoom_pos = _VIV_ZOOM_MAX-1;
 		
-		if (_viv_zoom_pos != old_zoom_pos)
+		if ((_viv_zoom_pos != old_zoom_pos) || (_viv_1to1 != old_1to1))
 		{
 			_viv_get_render_size(&rw,&rh);
 	/*
@@ -17859,8 +18426,8 @@ static void _viv_do_mousewheel_action(int action,int delta,int x,int y)
 				new_cursor_y = 0;
 			}
 
-			_viv_view_set((wide / 2) - (rw / 2) - cursor_x + new_cursor_x,(high / 2) - (rh / 2) - cursor_y + new_cursor_y,1);
-			
+			_viv_view_set((wide / 2) - (rw / 2) - cursor_x + (int)new_cursor_x,(high / 2) - (rh / 2) - cursor_y + (int)new_cursor_y,1);
+			_viv_toolbar_update_buttons();
 			InvalidateRect(_viv_hwnd,0,FALSE);
 		}
 	}
@@ -18000,11 +18567,16 @@ static HBITMAP _viv_get_mipmap(HBITMAP hbitmap,int image_wide,int image_high,int
 						last_hbitmap = SelectObject(mem_hdc,(*pmip)->hbitmap);
 						last2_hbitmap = SelectObject(mem2_hdc,best_hbitmap);
 						
-						last_stretch_mode = SetStretchBltMode(mem_hdc,HALFTONE);
+						if ((mip_wide < 32768) && (mip_high < 32768) && (best_wide < 32768) && (best_high < 32768))
+						{
+							last_stretch_mode = SetStretchBltMode(mem_hdc,HALFTONE);
+							SetBrushOrgEx(mem_hdc,0,0,NULL);
+						}
+						else
+						{
+							last_stretch_mode = SetStretchBltMode(mem_hdc,COLORONCOLOR);
+						}
 						
-						// for crazy large images -https://github.com/voidtools/voidImageViewer/issues/45
-						// use stitching, since we are using HALFTONE here, we will end up with sharp tile edges
-						// but's its better than showing a black image.
 						if (_viv_StretchBltStitch(mem_hdc,0,0,mip_wide,mip_high,mem2_hdc,0,0,best_wide,best_high,SRCCOPY,0,0,mip_wide,mip_high))
 						{
 							// OK
@@ -18028,14 +18600,23 @@ static HBITMAP _viv_get_mipmap(HBITMAP hbitmap,int image_wide,int image_high,int
 				
 				ReleaseDC(0,screen_hdc);
 			}
+
+			// 创建失败时不留空节点，保留上一级有效位图并返回，避免永久黑屏。
+			if (!(*pmip)->hbitmap)
+			{
+				mem_free(*pmip);
+				*pmip = NULL;
+				break;
+			}
 		}
 
 		best_wide = mip_wide;
 		best_high = mip_high;
 		best_hbitmap = (*pmip)->hbitmap;
 		
-		mip_wide = (image_wide + 1) / (2<<depth);
-		mip_high = (image_high + 1) / (2<<depth);
+		// 避免 depth>=30 时 2<<depth 溢出。
+		mip_wide = (mip_wide + 1) / 2;
+		mip_high = (mip_high + 1) / 2;
 		
 		if (mip_wide < 1)
 		{
@@ -18070,6 +18651,10 @@ static HBITMAP _viv_get_mipmap(HBITMAP hbitmap,int image_wide,int image_high,int
 		pmip = &(*pmip)->mipmap;
 		depth++;
 	}
+
+	*pmip_wide = best_wide;
+	*pmip_high = best_high;
+	return best_hbitmap;
 }
 
 static void _viv_preload_next(void)
@@ -18323,11 +18908,11 @@ debug_printf("activate preload\n");
 	_viv_image_high = _viv_preload_image_high;
 	_viv_preload_image_high = 0;
 
+	os_copy_memory(_viv_frame_fd,_viv_preload_fd,sizeof(WIN32_FIND_DATA));
+
 	_viv_start_first_frame();
 
 	_viv_process_pending_clear();
-	
-	os_copy_memory(_viv_frame_fd,_viv_preload_fd,sizeof(WIN32_FIND_DATA));
 
 	_viv_clear_preload_frames();
 	
@@ -18669,6 +19254,8 @@ static void _viv_do_left_click_action(int action)
 					case LEFT_DRAG_SCROLL:
 
 						_viv_doing = _VIV_DOING_1TO1SCROLL;
+						_viv_doing_x = _viv_view_x;
+						_viv_doing_y = _viv_view_y;
 
 						// really need to see where the cursor is..
 //							ShowCursor(FALSE);
@@ -18724,6 +19311,10 @@ static void _viv_do_left_click_action(int action)
 static void _viv_start_move_window(void)
 {
 	POINT cursor_pt;
+	if (_viv_is_fullscreen || _viv_is_window_maximized(_viv_hwnd))
+	{
+		return;
+	}
 					
 	GetCursorPos(&cursor_pt);
 		
@@ -18880,14 +19471,28 @@ debug_printf("STRETCHBLT1024 %d %d %d %d SRC %d %d %d %d\n",xDest,yDest,wDest,hD
 		int src_y;
 		int src_yrun;
 		int dst_y;
-		int clip_right;
-		int clip_bottom;
+		__int64 clip_right;
+		__int64 clip_bottom;
+		int max_src_w = _VIV_STRETCH_BLT_STITCH_SIZE;
+		int max_src_h = _VIV_STRETCH_BLT_STITCH_SIZE;
+		if (wDest > 16384)
+		{
+			int cap = (int)((16384LL * wSrc) / wDest);
+			if (cap < 1) cap = 1;
+			if (cap < max_src_w) max_src_w = cap;
+		}
+		if (hDest > 16384)
+		{
+			int cap = (int)((16384LL * hSrc) / hDest);
+			if (cap < 1) cap = 1;
+			if (cap < max_src_h) max_src_h = cap;
+		}
 		
 		dst_y = yDest;
 		src_y = ySrc;
 		src_yrun = hSrc;
-		clip_right = clip_x + clip_wide;
-		clip_bottom = clip_y + clip_high;
+		clip_right = (__int64)clip_x + (__int64)clip_wide;
+		clip_bottom = (__int64)clip_y + (__int64)clip_high;
 		
 		while(src_yrun)
 		{
@@ -18899,9 +19504,9 @@ debug_printf("STRETCHBLT1024 %d %d %d %d SRC %d %d %d %d\n",xDest,yDest,wDest,hD
 				break;
 			}
 			
-			src_high = src_yrun > _VIV_STRETCH_BLT_STITCH_SIZE ? _VIV_STRETCH_BLT_STITCH_SIZE : src_yrun;
+			src_high = src_yrun > max_src_h ? max_src_h : src_yrun;
 
-			dst_y2 = (((src_y + src_high) * (__int64)hDest) / hSrc) + yDest;
+			dst_y2 = (int)((((__int64)(src_y - ySrc + src_high)) * (__int64)hDest) / hSrc) + yDest;
 
 			if (dst_y2 >= clip_y)
 			{
@@ -18922,9 +19527,9 @@ debug_printf("STRETCHBLT1024 %d %d %d %d SRC %d %d %d %d\n",xDest,yDest,wDest,hD
 					int dst_wide;
 					int src_wide;
 					
-					src_wide = src_xrun > _VIV_STRETCH_BLT_STITCH_SIZE ? _VIV_STRETCH_BLT_STITCH_SIZE : src_xrun;
+					src_wide = src_xrun > max_src_w ? max_src_w : src_xrun;
 					
-					dst_x2 = (((src_x + src_wide) * (__int64)wDest) / wSrc) + xDest;
+					dst_x2 = (int)((((__int64)(src_x - xSrc + src_wide)) * (__int64)wDest) / wSrc) + xDest;
 					
 					dst_wide = dst_x2 - dst_x;
 					
@@ -18933,7 +19538,7 @@ debug_printf("STRETCHBLT1024 %d %d %d %d SRC %d %d %d %d\n",xDest,yDest,wDest,hD
 						break;
 					}
 
-					if (dst_x2 > clip_x)
+					if ((dst_x2 > clip_x) && (dst_wide > 0) && (dst_high > 0) && (dst_wide < 32768) && (dst_high < 32768))
 					{
 	debug_printf("DST %d %d %d %d SRC %d %d %d %d CLIP %d %d\n",dst_x,dst_y,dst_wide,dst_high,src_x,src_y,src_wide,src_high,dst_x2,clip_x);
 						if (!StretchBlt(hdcDest,dst_x,dst_y,dst_wide,dst_high,hdcSrc,src_x,src_y,src_wide,src_high,rop))
@@ -19015,7 +19620,7 @@ static void _viv_src_pixel_dc_free(void)
 
 static void _viv_get_src_pixel_rgb(int src_x,int src_y,COLORREF *out_colorref)
 {
-	if (_viv_frame_count)
+	if ((_viv_frame_count > 0) && _viv_frames && (_viv_frame_position >= 0) && (_viv_frame_position < _viv_frame_loaded_count))
 	{
 		HDC mem_hdc;
 		
@@ -19044,7 +19649,11 @@ static void _viv_get_src_pixel_rgb(int src_x,int src_y,COLORREF *out_colorref)
 			
 			if ((last_hbitmap) && (last_hbitmap != HGDI_ERROR))
 			{
-				*out_colorref = GetPixel(mem_hdc,src_x,src_y);
+				COLORREF c = GetPixel(mem_hdc,src_x,src_y);
+				if (c != CLR_INVALID)
+				{
+					*out_colorref = c;
+				}
 				
 				// 必须立刻还原：一张位图同一时刻只能被一个 DC 选中。
 				// 若长期持有，绘制路径（WM_PAINT 的 mipmap 命中原图时）
@@ -19185,13 +19794,15 @@ static int _viv_safe_copy_data(const void *base,SIZE_T src_size,const void *src,
 // variable-length filename/SIZE/DATE payload must all fit inside
 // the COPYDATA buffer before anything is read. Returns 1 and fills
 // *fd on success, 0 on a malformed reply.
-static int _viv_everything_parse_item(const COPYDATASTRUCT *cds,const EVERYTHING_IPC_ITEM2 *item,WIN32_FIND_DATA *fd)
+static int _viv_everything_parse_item(const COPYDATASTRUCT *cds,DWORD request_flags,DWORD numitems,const EVERYTHING_IPC_ITEM2 *item,WIN32_FIND_DATA *fd)
 {
 	DWORD filename_len;
+	SIZE_T min_offset;
 	char *p;
 	SIZE_T remaining;
 
-	if (item->data_offset > cds->cbData)
+	min_offset = sizeof(EVERYTHING_IPC_LIST2) + ((SIZE_T)numitems * sizeof(EVERYTHING_IPC_ITEM2));
+	if ((item->data_offset < min_offset) || (item->data_offset > cds->cbData))
 	{
 		return 0;
 	}
@@ -19232,7 +19843,7 @@ static int _viv_everything_parse_item(const COPYDATASTRUCT *cds,const EVERYTHING
 	remaining -= (filename_len + 1) * sizeof(wchar_t);
 
 	// EVERYTHING_IPC_QUERY2_REQUEST_SIZE
-	if (_viv_everything_request_flags & EVERYTHING_IPC_QUERY2_REQUEST_SIZE)
+	if (request_flags & EVERYTHING_IPC_QUERY2_REQUEST_SIZE)
 	{
 		if (remaining < 2 * sizeof(DWORD)) return 0;
 		fd->nFileSizeLow = *(DWORD *)p;
@@ -19243,7 +19854,7 @@ static int _viv_everything_parse_item(const COPYDATASTRUCT *cds,const EVERYTHING
 	}
 
 	// EVERYTHING_IPC_QUERY2_REQUEST_DATE_CREATED
-	if (_viv_everything_request_flags & EVERYTHING_IPC_QUERY2_REQUEST_DATE_CREATED)
+	if (request_flags & EVERYTHING_IPC_QUERY2_REQUEST_DATE_CREATED)
 	{
 		if (remaining < 2 * sizeof(DWORD)) return 0;
 		fd->ftCreationTime.dwLowDateTime = *(DWORD *)p;
@@ -19254,7 +19865,7 @@ static int _viv_everything_parse_item(const COPYDATASTRUCT *cds,const EVERYTHING
 	}
 
 	// EVERYTHING_IPC_QUERY2_REQUEST_DATE_MODIFIED
-	if (_viv_everything_request_flags & EVERYTHING_IPC_QUERY2_REQUEST_DATE_MODIFIED)
+	if (request_flags & EVERYTHING_IPC_QUERY2_REQUEST_DATE_MODIFIED)
 	{
 		if (remaining < 2 * sizeof(DWORD)) return 0;
 		fd->ftLastWriteTime.dwLowDateTime = *(DWORD *)p;
@@ -19287,9 +19898,22 @@ static int _viv_send_everything_query(const wchar_t *search,DWORD reply_message,
 		DWORD size;
 		wchar_t new_search[STRING_SIZE];
 
-		string_copy_utf8_string(new_search,"ext:bmp;gif;heic;heif;ico;jpeg;jpg;png;tif;tiff;webp <*");
-		string_cat(new_search,search);
-		string_cat_utf8(new_search,">");
+		{
+			size_t pos;
+			const wchar_t *sp = search ? search : L"";
+			string_copy_utf8_string(new_search,"ext:bmp;gif;heic;heif;ico;jpeg;jpg;png;tif;tiff;webp <*");
+			pos = string_get_length(new_search);
+			while (*sp && (pos + 2 < STRING_SIZE))
+			{
+				if ((*sp != L'<') && (*sp != L'>'))
+				{
+					new_search[pos++] = *sp;
+				}
+				sp++;
+			}
+			new_search[pos++] = L'>';
+			new_search[pos] = 0;
+		}
 
 		size = (DWORD)(sizeof(EVERYTHING_IPC_QUERY2) + (string_get_length(new_search) + 1) * sizeof(wchar_t));
 
@@ -19326,10 +19950,10 @@ static int _viv_send_everything_query(const wchar_t *search,DWORD reply_message,
 		cds.cbData = size;
 		cds.lpData = q;
 
-		SendMessage(everything_hwnd,WM_COPYDATA,(WPARAM)_viv_hwnd,(LPARAM)&cds);
-
-		mem_free(q);
-
-		return 1;
+		{
+			LRESULT sent = SendMessage(everything_hwnd,WM_COPYDATA,(WPARAM)_viv_hwnd,(LPARAM)&cds);
+			mem_free(q);
+			return sent ? 1 : 0;
+		}
 	}
 }

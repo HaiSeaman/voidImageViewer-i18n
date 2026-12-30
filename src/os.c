@@ -161,7 +161,14 @@ static const GUID _os_IID_IFileOpenDialog = {0xd57c7288,0xd4ad,0x4768,{0xbe,0x02
 static const GUID _os_CLSID_FileOpenDialog = {0xdc1c5a9c,0xe88a,0x4dde,{0xa5,0xa1,0x60,0xf8,0x2a,0x20,0xae,0xf7}};
 static const GUID _os_IID_IPropertyStore = {0x886d8eeb,0x8cf2,0x4446,{0x8d,0x02,0xcd,0xba,0x1d,0xbd,0xcf,0x99}};
 static const GUID _os_FMTID_ImageProperties = {0x14B81DA1,0x0135,0x4D31,{0x96,0xD9,0x6C,0xBF,0xC9,0x67,0x1A,0x99}};
-static const GUID _os_FMTID_GPS = {0x8727CFFF,0x4868,0x4EC6,{0xAD,0x5B,0x81,0xB9,0x85,0x21,0xD1,0xAB}};
+static const GUID _os_FMTID_PhotoLensModel = {0xE1277516,0x2B5F,0x4869,{0x89,0xB1,0x2E,0x58,0x5B,0xD3,0x8B,0x7A}};
+static const GUID _os_FMTID_PhotoEXIFVersion = {0xD35F743A,0xEB2E,0x47F2,{0xA2,0x86,0x84,0x41,0x32,0xCB,0x14,0x27}};
+static const GUID _os_FMTID_GPS_Latitude = {0x8727CFFF,0x4868,0x4EC6,{0xAD,0x5B,0x81,0xB9,0x85,0x21,0xD1,0xAB}};
+static const GUID _os_FMTID_GPS_LatitudeRef = {0x029C0252,0x5B86,0x46C7,{0xAC,0xA0,0x27,0x69,0xFF,0xC8,0xE3,0xD4}};
+static const GUID _os_FMTID_GPS_Longitude = {0xC4C4DBB2,0xB593,0x466B,{0xBB,0xDA,0xD0,0x3D,0x27,0xD5,0xE4,0x3A}};
+static const GUID _os_FMTID_GPS_LongitudeRef = {0x33DCF22B,0x28D5,0x464C,{0x80,0x35,0x1E,0xE9,0xEF,0xD2,0x52,0x78}};
+static const GUID _os_FMTID_GPS_Altitude = {0x827EDB4F,0x5B73,0x44A7,{0x89,0x1D,0xFD,0xFF,0xAB,0xEA,0x35,0xCA}};
+static const GUID _os_FMTID_GPS_ImgDirection = {0x16473C91,0xD017,0x4ED9,{0xBA,0x4D,0xB6,0xBA,0xA5,0x5D,0xBC,0xF8}};
 static HRESULT (WINAPI *_os_SHCreateItemFromIDList)(ITEMIDLIST *pidl,REFIID riid,void **ppv) = 0;
 static HRESULT (WINAPI *_os_SHGetPropertyStoreFromIDList)(ITEMIDLIST *pidl,int flags,REFIID riid,void **ppv) = 0;
 
@@ -1239,7 +1246,8 @@ int os_browse_for_folder(HWND parent,wchar_t *filename)
 			
 			ret = 0;
 			
-			file_open_dialog->lpVtbl->SetOptions(file_open_dialog,0x2028);
+			// FOS_PICKFOLDERS(0x20) | FOS_FORCEFILESYSTEM(0x40) | FOS_NOCHANGEDIR(0x08)
+			file_open_dialog->lpVtbl->SetOptions(file_open_dialog,0x0068);
 
 			shell_item = _os_shellitem_from_filename(filename);
 			if (shell_item)
@@ -1332,6 +1340,21 @@ VIV_UINT64 os_get_tick_freq(void)
 	}
 	
 	return 0;
+}
+
+VIV_UINT64 os_get_tick_ms(void)
+{
+	VIV_UINT64 freq;
+	VIV_UINT64 count;
+
+	freq = os_get_tick_freq();
+	if (freq)
+	{
+		count = os_get_tick_count();
+		return (count / freq) * 1000 + ((count % freq) * 1000) / freq;
+	}
+
+	return (VIV_UINT64)GetTickCount();
 }
 
 // The cool Win95 hack, so the compiler can launch on it, even compiled with VS2005
@@ -1627,7 +1650,7 @@ int os_get_orientation(const wchar_t *filename)
 			}
 			else
 			{
-				debug_printf((const utf8_t *)"%s: no pidl\n",filename)	;
+				debug_printf("%S: no pidl\n",filename);
 			}
 		}
 		else
@@ -1746,8 +1769,8 @@ static void _os_pv_datetime(const PROPVARIANT *pv,wchar_t *buf,int buf_size)
 	{
 		_os_pv_string(pv,buf,buf_size);
 		
-		// EXIF 常见格式 "YYYY:MM:DD HH:MM:SS"，把它变成更常见的短横线格式。
-		if ((buf[4] == ':') && (buf[7] == ':'))
+		// EXIF 常见格式 "YYYY:MM:DD HH:MM:SS"，先查长度避免短串读栈垃圾。
+		if ((string_get_length(buf) >= 10) && (buf[4] == ':') && (buf[7] == ':'))
 		{
 			buf[4] = '-';
 			buf[7] = '-';
@@ -1829,7 +1852,11 @@ static void _os_read_metadata_props(_os_IPropertyStore_t *ps,os_image_metadata_t
 	OS_PS_STRING(305,software);
 	OS_PS_STRING(315,artist);
 	OS_PS_STRING(33432,copyright);
-	OS_PS_STRING(42036,lens);
+	if (_os_ps_get(ps,&_os_FMTID_PhotoLensModel,100,&pv))
+	{
+		_os_pv_string(&pv,m->lens,sizeof(m->lens)/sizeof(wchar_t));
+		PropVariantClear(&pv);
+	}
 	
 	if (_os_ps_get(ps,&_os_FMTID_ImageProperties,306,&pv))
 	{
@@ -1860,7 +1887,7 @@ static void _os_read_metadata_props(_os_IPropertyStore_t *ps,os_image_metadata_t
 	OS_PS_INT(34850,exposure_program,has_exposure_program);
 	OS_PS_INT(274,orientation,has_orientation);
 	
-	if (_os_ps_get(ps,&_os_FMTID_ImageProperties,36864,&pv))
+	if (_os_ps_get(ps,&_os_FMTID_PhotoEXIFVersion,100,&pv))
 	{
 		_os_pv_string(&pv,m->exif_version,sizeof(m->exif_version)/sizeof(wchar_t));
 		PropVariantClear(&pv);
@@ -1882,7 +1909,7 @@ static void _os_read_metadata_props(_os_IPropertyStore_t *ps,os_image_metadata_t
 		PropVariantClear(&pv);
 	}
 	
-	if (_os_ps_get(ps,&_os_FMTID_GPS,100,&pv))
+	if (_os_ps_get(ps,&_os_FMTID_GPS_Latitude,100,&pv))
 	{
 		if (_os_pv_dms(&pv,m->gps_latitude))
 		{
@@ -1890,7 +1917,7 @@ static void _os_read_metadata_props(_os_IPropertyStore_t *ps,os_image_metadata_t
 		}
 		PropVariantClear(&pv);
 	}
-	if (_os_ps_get(ps,&_os_FMTID_GPS,101,&pv))
+	if (_os_ps_get(ps,&_os_FMTID_GPS_Longitude,100,&pv))
 	{
 		if (_os_pv_dms(&pv,m->gps_longitude))
 		{
@@ -1898,17 +1925,17 @@ static void _os_read_metadata_props(_os_IPropertyStore_t *ps,os_image_metadata_t
 		}
 		PropVariantClear(&pv);
 	}
-	if (_os_ps_get(ps,&_os_FMTID_GPS,103,&pv))
+	if (_os_ps_get(ps,&_os_FMTID_GPS_LatitudeRef,100,&pv))
 	{
 		_os_pv_string(&pv,m->gps_latitude_ref,sizeof(m->gps_latitude_ref)/sizeof(wchar_t));
 		PropVariantClear(&pv);
 	}
-	if (_os_ps_get(ps,&_os_FMTID_GPS,104,&pv))
+	if (_os_ps_get(ps,&_os_FMTID_GPS_LongitudeRef,100,&pv))
 	{
 		_os_pv_string(&pv,m->gps_longitude_ref,sizeof(m->gps_longitude_ref)/sizeof(wchar_t));
 		PropVariantClear(&pv);
 	}
-	if (_os_ps_get(ps,&_os_FMTID_GPS,102,&pv))
+	if (_os_ps_get(ps,&_os_FMTID_GPS_Altitude,100,&pv))
 	{
 		if (_os_pv_is_number(&pv))
 		{
@@ -1917,7 +1944,7 @@ static void _os_read_metadata_props(_os_IPropertyStore_t *ps,os_image_metadata_t
 		}
 		PropVariantClear(&pv);
 	}
-	if (_os_ps_get(ps,&_os_FMTID_GPS,106,&pv))
+	if (_os_ps_get(ps,&_os_FMTID_GPS_ImgDirection,100,&pv))
 	{
 		if (_os_pv_is_number(&pv))
 		{
@@ -2360,7 +2387,7 @@ int os_get_static_wide(HWND hwnd,int id)
 		
 		SelectObject(hdc,lastfont);
 		
-		ReleaseDC(hwnd,hdc);
+		ReleaseDC(dialog_item_hwnd,hdc);
 	}
 	
 	return wide;

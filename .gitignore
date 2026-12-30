@@ -43,6 +43,7 @@ vs2026/voidImageViewer/
 # ===== NSIS 安装包输出 / 发布目录 =====
 nsis/*Setup*.exe
 release/
+dist_test/
 
 # ===== third_party：构建树、工具链、压缩包、预编译库 =====
 # libheif-1.23.1 / libde265-1.0.15 源码保留（可用 rebuild_de265_x64_opt.bat 等脚本重建）

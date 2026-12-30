@@ -68,12 +68,24 @@ if ((localization_id < 0) || (localization_id >= LOCALIZATION_ID_COUNT))
 
 const utf8_t *localization_get_en_us_string(localization_id_t localization_id)
 {
+#ifdef _DEBUG
+	if ((localization_id < 0) || (localization_id >= LOCALIZATION_ID_COUNT))
+	{
+		debug_fatal("bad localization id %d\n",localization_id);
+	}
+#endif
 	return _localization_string_array_en_us[localization_id];
 }
 
-void localization_set_language(localization_id_t lang)
+void localization_set_language(int lang)
 {
-	if (lang >= 0 && lang < LOCALIZATION_LANGUAGE_COUNT)
+	if (lang == -1)
+	{
+		config_language = -1;
+		localization_init();
+		config_save_settings(config_appdata);
+	}
+	else if (lang >= 0 && lang < LOCALIZATION_LANGUAGE_COUNT)
 	{
 		localization_language = (BYTE)lang;
 		config_language = (int)lang;

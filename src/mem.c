@@ -241,7 +241,7 @@ void mem_free_debug(const char *file,int line,void *p)
 		{
 			if ((((mem_debug_t *)p)-1)->magic[magici] != p)
 			{
-				debug_fatal("INVALID FREE from %s(%d): %p bad magic 1 %u: %p",file,line,magici,p,(((mem_debug_t *)p)-1)->magic[magici]);
+				debug_fatal("INVALID FREE from %s(%d): %p bad magic 1 %u: %p",file,line,p,magici,(((mem_debug_t *)p)-1)->magic[magici]);
 			}
 		}
 	}

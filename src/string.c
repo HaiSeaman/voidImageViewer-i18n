@@ -60,8 +60,15 @@ wchar_t *string_alloc_utf8(const utf8_t *s)
 	wlen = MultiByteToWideChar(CP_UTF8,0,s,-1,0,0);
 	
 	p = (wchar_t *)mem_alloc((wlen + 1) * sizeof(wchar_t));
+	p[0] = 0;
 	
-	MultiByteToWideChar(CP_UTF8,0,s,-1,p,wlen+1);
+	if (wlen > 0)
+	{
+		if (MultiByteToWideChar(CP_UTF8,0,s,-1,p,(int)(wlen + 1)) <= 0)
+		{
+			p[0] = 0;
+		}
+	}
 		
 	return p;
 }
@@ -430,23 +437,27 @@ void string_vprintf(wchar_t *wbuf,const char *format,va_list argptr)
 
 				case 'f':
 					{
+						double dv;
 						int num;
 						wchar_t numbuf[64];
 						const wchar_t *s;
 						uintptr_t lz;
 
-						// use full double precision and round-half-up instead of
-						// truncating through a float multiply.
-						num = (int)(va_arg(argptr,double) * 1000.0 + 0.5);
-						
-						if (num < 0)
+						dv = va_arg(argptr,double);
+						if (dv != dv) dv = 0.0;
+						if (dv > 2000000.0) dv = 2000000.0;
+						if (dv < -2000000.0) dv = -2000000.0;
+						if (dv < 0.0)
 						{
-							if (d < e)
+							num = (int)(-dv * 1000.0 + 0.5);
+							if (num && (d < e))
 							{
 								*d++ = '-';
 							}
-							
-							num = -num;
+						}
+						else
+						{
+							num = (int)(dv * 1000.0 + 0.5);
 						}
 
 						string_format_number(numbuf,num / 1000);
@@ -502,6 +513,7 @@ void string_vprintf(wchar_t *wbuf,const char *format,va_list argptr)
 						wchar_t *s;
 						
 						utf8_string = va_arg(argptr,const utf8_t *);
+						if (!utf8_string) utf8_string = (const utf8_t *)"";
 						
 						string_copy_utf8_string(converted_s,utf8_string);
 						s = converted_s;
@@ -523,6 +535,7 @@ void string_vprintf(wchar_t *wbuf,const char *format,va_list argptr)
 						const wchar_t *s;
 						
 						s = va_arg(argptr,const wchar_t *);
+						if (!s) s = L"";
 						
 						while(*s)
 						{
@@ -545,9 +558,19 @@ void string_vprintf(wchar_t *wbuf,const char *format,va_list argptr)
 			
 			fp = _string_get_utf8_char(fp,&ch);
 			
+			if (ch > 0xFFFF && ch <= 0x10FFFF)
+			{
+				ch -= 0x10000;
+				if (d + 1 < e)
+				{
+					*d++ = (wchar_t)(0xD800 + (ch >> 10));
+					*d++ = (wchar_t)(0xDC00 + (ch & 0x3FF));
+				}
+			}
+			else
 			if (d < e)
 			{
-				*d++ = ch;
+				*d++ = (wchar_t)ch;
 			}
 		}
 	}
@@ -617,16 +640,21 @@ wchar_t *string_format_number(wchar_t *buf,__int64 number)
 	wchar_t backbuf[MAX_PATH];
 	wchar_t *n;
 	wchar_t *d;
+	unsigned __int64 unum;
 	
 	d = buf;
 	
 	if (number < 0)
 	{
-		number = -number;
+		unum = (unsigned __int64)(-(number + 1)) + 1;
 		*d++ = '-';
 	}
+	else
+	{
+		unum = (unsigned __int64)number;
+	}
 
-	if (!number)
+	if (!unum)
 	{
 		*d++ = '0';
 		*d = 0;
@@ -635,10 +663,10 @@ wchar_t *string_format_number(wchar_t *buf,__int64 number)
 	
 	n = backbuf;
 	
-	while(number)
+	while(unum)
 	{
-		*n++ = (number % 10) + '0';
-		number /= 10;
+		*n++ = (wchar_t)((unum % 10) + '0');
+		unum /= 10;
 	}
 
 	while(n > backbuf)

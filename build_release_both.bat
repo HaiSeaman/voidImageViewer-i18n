@@ -1,7 +1,15 @@
 @echo off
-rem Build both Release exes (x64 + Win32) without pausing.
-rem Locates Visual Studio via vswhere instead of a hard-coded path.
+rem Build both x64 release artifacts (portable + installer) without pausing:
+rem   release\<VERSION>\voidImageViewer.exe
+rem   release\<VERSION>\voidImageViewer-Setup.exe
 setlocal
+
+set ROOT=%~dp0
+for /f "usebackq tokens=3" %%v in (`findstr /b /c:"!define VERSION " "%ROOT%nsis\version.nsh"`) do set VER=%%~v
+if not defined VER (
+    echo Failed to read VERSION from nsis\version.nsh
+    exit /b 1
+)
 
 set VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe
 if not exist "%VSWHERE%" (
@@ -17,22 +25,36 @@ if not defined VS_PATH (
 
 call "%VS_PATH%\VC\Auxiliary\Build\vcvarsall.bat" x64 >nul
 
-echo === x64 Release ===
-msbuild vs2026\voidImageViewer.sln /t:Rebuild /p:Configuration=Release /p:Platform=x64 /m /v:m /nologo
+echo === Build Release^|x64 ===
+msbuild "%ROOT%vs2026\voidImageViewer.sln" /t:Rebuild /p:Configuration=Release /p:Platform=x64 /m /v:m /nologo
 if errorlevel 1 goto fail
 
-echo === Win32 Release ===
-msbuild vs2026\voidImageViewer.sln /t:Rebuild /p:Configuration=Release /p:Platform=Win32 /m /v:m /nologo
+set OUTDIR=%ROOT%release\%VER%
+if not exist "%OUTDIR%" mkdir "%OUTDIR%"
+copy /y "%ROOT%vs2026\x64\Release\voidImageViewer.exe" "%OUTDIR%\voidImageViewer.exe" >nul
 if errorlevel 1 goto fail
 
-echo BUILD OK
-dir /b vs2026\x64\Release\voidImageViewer.exe
-dir /b vs2026\Release\voidImageViewer.exe
-goto done
+set MAKENSIS=
+where makensis.exe >nul 2>&1
+if not errorlevel 1 set MAKENSIS=makensis.exe
+if not defined MAKENSIS if exist "%ProgramFiles(x86)%\NSIS\makensis.exe" set MAKENSIS=%ProgramFiles(x86)%\NSIS\makensis.exe
+if not defined MAKENSIS if exist "%ProgramFiles%\NSIS\makensis.exe" set MAKENSIS=%ProgramFiles%\NSIS\makensis.exe
+if not defined MAKENSIS (
+    echo makensis.exe not found; install NSIS to build voidImageViewer-Setup.exe
+    goto fail
+)
+
+echo === Package voidImageViewer-Setup.exe (x64, auto OS language) ===
+pushd "%ROOT%nsis"
+"%MAKENSIS%" /V2 /DVS_VERSION=vs2026 /DBUILD_CONFIG=Release installer.nsi
+set NSIS_ERR=%ERRORLEVEL%
+popd
+if not "%NSIS_ERR%"=="0" goto fail
+
+echo BUILD OK -^> %OUTDIR%
+dir /b "%OUTDIR%"
+exit /b 0
 
 :fail
 echo BUILD FAILED
 exit /b 1
-
-:done
-endlocal

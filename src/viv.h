@@ -36,11 +36,15 @@ extern "C" {
 #pragma warning(disable : 4701) // potentially uninitialized local variable 'last_stretch_mode' used
 
 // REQUIRES IE 5.01
+#ifndef _WIN32_IE
 #define _WIN32_IE 0x0501
+#endif
 
 // WINNT required for some header definitions.
 // minimum is really 0x0400
+#ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0501
+#endif
 
 #define WIN32_LEAN_AND_MEAN
 
@@ -240,6 +244,9 @@ enum
 	VIV_ID_FILE_MANAGE_FAVORITES,
 	VIV_ID_NAV_FILTER,
 	VIV_ID_VIEW_IMAGE_INFO,
+
+	// v3.8
+	VIV_ID_LANGUAGE_AUTO,
 };
 
 // v3.7: 动态菜单项 ID 区间（最近打开 / 收藏夹）

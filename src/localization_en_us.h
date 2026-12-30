@@ -387,5 +387,13 @@ const utf8_t *_localization_string_array_en_us[LOCALIZATION_ID_COUNT] =
 	"GPS time",
 	"Property",
 	"Value",
+	// v3.8
+	"Follow System",
+	"Check for Updates",
+	"Checking...",
+	"A new version is available!\n\nCurrent version: %S\nLatest version: %S\n\nOpen the project page?",
+	"You are using the latest version (%S).",
+	"Failed to check for updates (code %d).\nPlease check your network connection and try again.",
+	"Failed to parse release information from GitHub.",
 
 };

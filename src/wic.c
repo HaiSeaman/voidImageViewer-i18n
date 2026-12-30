@@ -35,6 +35,9 @@ static int _wic_pixel_format_has_alpha(const WICPixelFormatGUID *format)
 	// formats known not to have alpha.
 	if (IsEqualGUID(format,&GUID_WICPixelFormat24bppBGR) ||
 		IsEqualGUID(format,&GUID_WICPixelFormat24bppRGB) ||
+		IsEqualGUID(format,&GUID_WICPixelFormat32bppBGR) ||
+		IsEqualGUID(format,&GUID_WICPixelFormat32bppBGR101010) ||
+		IsEqualGUID(format,&GUID_WICPixelFormat16bppBGR555) ||
 		IsEqualGUID(format,&GUID_WICPixelFormat48bppRGB) ||
 		IsEqualGUID(format,&GUID_WICPixelFormat48bppBGR) ||
 		IsEqualGUID(format,&GUID_WICPixelFormat8bppGray) ||

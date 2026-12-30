@@ -19,17 +19,21 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 #
-# Convert NSIS files to UTF-8 with BOM encoding
-# This is required for NSIS to properly handle Chinese characters
+# Convert NSIS scripts/license to UTF-8 with BOM, and keep Chinese InstallOptions
+# INI files in UTF-16 LE with BOM (required by Unicode InstallOptions::make_unicode
+# so Chinese text does not decode as the OS ANSI code page).
 
-$files = @(
+$utf8BomFiles = @(
     "installer.nsi",
-    "installer_license_Chinese.txt",
+    "installer_license_Chinese.txt"
+)
+
+$utf16BomFiles = @(
     "InstallOptions_Chinese.ini",
     "InstallOptions2_Chinese.ini"
 )
 
-foreach ($file in $files) {
+foreach ($file in $utf8BomFiles) {
     $filePath = Join-Path $PSScriptRoot $file
     if (Test-Path $filePath) {
         $bytes = [System.IO.File]::ReadAllBytes($filePath)
@@ -41,6 +45,23 @@ foreach ($file in $files) {
             Write-Host "Converting $file to UTF-8 with BOM..."
             $content = Get-Content $filePath -Raw -Encoding UTF8
             [System.IO.File]::WriteAllText($filePath, $content, [System.Text.UTF8Encoding]::new($true))
+            Write-Host "  Done: $file" -ForegroundColor Green
+        }
+    } else {
+        Write-Host "  Warning: $file not found" -ForegroundColor Yellow
+    }
+}
+
+foreach ($file in $utf16BomFiles) {
+    $filePath = Join-Path $PSScriptRoot $file
+    if (Test-Path $filePath) {
+        $bytes = [System.IO.File]::ReadAllBytes($filePath)
+        if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+            Write-Host "  Skipped (already UTF-16 LE BOM): $file" -ForegroundColor Gray
+        } else {
+            Write-Host "Converting $file to UTF-16 LE with BOM..."
+            $content = Get-Content $filePath -Raw -Encoding UTF8
+            [System.IO.File]::WriteAllText($filePath, $content, [System.Text.UnicodeEncoding]::new($false, $true))
             Write-Host "  Done: $file" -ForegroundColor Green
         }
     } else {

@@ -6,7 +6,7 @@ English | [简体中文](README_CN.md)
 
 > A lightweight, blazing-fast image viewer built for Windows, featuring seamless switching between 10 UI languages, 1:1 pixel-perfect zoom by default, and smooth animated GIF / WebP playback.
 > This project is based on [voidtools/voidImageViewer](https://github.com/voidtools/voidImageViewer) with immersive-experience enhancements and multilingual support.
-> **Current version: v3.7**
+> **Current version: v3.8**
 
 [Download](#download) | [Key Changes](#key-changes-compared-to-the-original) | [Features](#features) | [Usage](#usage) | [Building from Source](#building-from-source) | [License](#license-and-acknowledgements)
 
@@ -33,7 +33,8 @@ This fork builds on that foundation with comprehensive enhancements: **10 UI lan
 | **Interaction fixes & audit (v3.4)** | Fixes ghosting/misalignment of the borderless overlay while dragging an image, and restores middle-button drag-scrolling (broken since an early version); replaces the "Help" submenu at the bottom of the context menu with a single "About" item and adds a repository link button to the About dialog; completes a full-database translation-completeness and code-cleanliness audit. |
 | **Menu simplification & stability (v3.5)** | Trims the top level of the right-click menu (removes the four "Allow Shrinking / Keep Aspect Ratio / Fill Window / 1:1" entries that duplicated the View submenu — the commands and shortcuts are fully preserved); fixes six stability hazards (a failed string copy that did not terminate its buffer, a duplicated 1:1 check-mark refresh, uninitialized locals and image pointer, an unchecked pen handle, a duplicated header declaration); removes 15 unused resource IDs and leftover build artifacts. |
 | **Battery-friendly & memory-safe (v3.6)** | The animation timer no longer polls every 1 ms — it now follows the actual frame duration and **truly stops when paused** (wake-ups drop from ~1000/s to ~10/s, which helps laptop battery life); adds a **memory guard for animated images** (decoding resolution is reduced automatically above 500 MB — measured reductions up to 94% — preventing huge animations from exhausting memory); the pixel-sampling path now reuses one cached DC; fixes three defects (long-filename buffer overflow, per-frame EXIF orientation flipping in animated WebP, division-by-zero NaN when resizing with no image), plus six latent hazards and five build-configuration issues. |
-| **Browsing & image information (v3.7)** | Adds **Recent Files / Favorites** (File menu and context menu; 20 recent entries, 100 favorites); adds **playlist filtering by name** (`Alt+F` floating bar, file-name/full-path matching, works with shuffle and preloading); adds an **Image Information panel** (`Ctrl+I`, modeless, file/image/EXIF/GPS, Property System + GDI+ fallback, Copy All). Also fixes the greyed-out favorite command, wrong recent path during preload activation, zero-match filter clearing the playlist, RTL not restored, malformed EXIF handling and more. |
+| **x64-only, auto OS language & update check (v3.8)** | Drops x86 and split `en-US`/`zh-CN` builds: releases now contain only `voidImageViewer.exe` (x64 portable) and `voidImageViewer-Setup.exe` (x64 installer auto-matching OS UI language). Adds a **Follow System** menu entry (default `language=-1`), a **Check for Updates** button in the About dialog (checks GitHub Releases API via WinHTTP and opens the project page without auto-downloading), fixes HEIC EXIF orientation offset (`+4`), changes filter shortcut to `Ctrl+F`, and completes all 8 v3.7/v3.8 translations plus stability/UI fixes. |
+| **Browsing & image information (v3.7)** | Adds **Recent Files / Favorites** (File menu and context menu; 20 recent entries, 100 favorites); adds **playlist filtering by name** (`Ctrl+F` floating bar, file-name/full-path matching, works with shuffle and preloading); adds an **Image Information panel** (`Ctrl+I`, modeless, file/image/EXIF/GPS, Property System + GDI+ fallback, Copy All). Also fixes the greyed-out favorite command, wrong recent path during preload activation, zero-match filter clearing the playlist, RTL not restored, malformed EXIF handling and more. |
 
 ---
 
@@ -52,7 +53,7 @@ This fork builds on that foundation with comprehensive enhancements: **10 UI lan
   - Portuguese (`Portuguese`)
   - Italian (`Italian`)
   - Arabic (`Arabic` — supports RTL right-to-left mirrored layout)
-- **Smart language detection**: automatically detects the Windows system language on first launch and falls back to English if it is not in the supported list.
+- **Follow System language (default)**: automatically matches the Windows UI language on every launch (all 10 supported languages; falls back to English). Manual overrides are still available under **View → Language**, with a **Follow System** option to revert anytime.
 - **Dynamic redraw**: switching languages takes effect instantly without a restart — the menu bar, context menu and dialogs all update on the fly.
 
 ### Image Formats & Decoding
@@ -93,7 +94,7 @@ This fork builds on that foundation with comprehensive enhancements: **10 UI lan
 
 - **Smart preloading**: "preload next image" and "cache previous image" for lag-free image switching.
 - **Flexible sorting**: by file name, file size, modification time, creation time, or full path, in ascending/descending order, with **Natural Sort** support.
-- **Filter by name (v3.7)**: press `Alt+F` for a floating filter bar; live file-name or full-path matching, `Enter` jumps to the next match, `Esc` clears. Filtering only affects navigation candidates — it never deletes or reorders the playlist, and zero matches never clears it.
+- **Filter by name (v3.7)**: press `Ctrl+F` for a floating filter bar; live file-name or full-path matching, `Enter` jumps to the next match, `Esc` clears. Filtering only affects navigation candidates — it never deletes or reorders the playlist, and zero matches never clears it.
 - **Recent Files / Favorites (v3.7)**: two new File submenus; up to 20 recent entries and 100 favorites, with a manager dialog for open/remove/clear.
 - **Everything integration**: directly use local global search results from [Everything](https://www.voidtools.com/) as the image playlist.
 
@@ -110,6 +111,10 @@ This fork builds on that foundation with comprehensive enhancements: **10 UI lan
 - **Clipboard & image handling**: copy the image to the clipboard in one click, copy the file path, automatic rotation by EXIF orientation (`System.Photo.Orientation`), and lossless rotation.
 - **Wallpaper & printing**: set the image as the desktop wallpaper and invoke the system print dialog.
 
+### About & Update Check (v3.8)
+
+- Click **Check for Updates** (left of **Project** in the About dialog) to check the latest formal GitHub Release via built-in `WINHTTP.dll` (no auto-download, never blocks the UI). When a newer version is found, confirm to open `https://github.com/HaiSeaman/voidImageViewer-i18n` in your browser.
+
 ### Interface & Hotkey Customization
 
 - **Key mapping**: every keyboard shortcut can be added, modified and removed.
@@ -125,16 +130,12 @@ This fork builds on that foundation with comprehensive enhancements: **10 UI lan
   - Voidtools forum thread: [https://www.voidtools.com/forum/viewtopic.php?t=5623](https://www.voidtools.com/forum/viewtopic.php?t=5623)
   - Voidtools GitHub repository: [https://github.com/voidtools/voidImageViewer](https://github.com/voidtools/voidImageViewer)
 
-**v3.7 release files**: portable ZIP archives for 32-bit (`x86`) and 64-bit (`x64`) — extract and run; standard NSIS installers (Chinese/English) are also provided.
+**v3.8 release files**: 64-bit (`x64`) only — no separate `x86`, `en-US`, or `zh-CN` builds. Both executables automatically follow the Windows UI language.
 
 | Type | File |
 | --- | --- |
-| Portable x64 | `voidImageViewer-3.7.x64.zip` |
-| Portable x86 | `voidImageViewer-3.7.x86.zip` |
-| Installer x64 Chinese | `voidImageViewer-3.7.x64.zh-CN-Setup.exe` |
-| Installer x64 English | `voidImageViewer-3.7.x64.en-US-Setup.exe` |
-| Installer x86 Chinese | `voidImageViewer-3.7.x86.zh-CN-Setup.exe` |
-| Installer x86 English | `voidImageViewer-3.7.x86.en-US-Setup.exe` |
+| Portable x64 | `voidImageViewer.exe` |
+| Installer x64 (auto language) | `voidImageViewer-Setup.exe` |
 
 ---
 
@@ -145,7 +146,7 @@ This fork builds on that foundation with comprehensive enhancements: **10 UI lan
 1. Double-click `voidImageViewer.exe` to launch, or drag image files directly into the program window.
 2. **Right-click** to bring up the main menu (borderless immersive mode is enabled by default).
 3. Scroll the mouse wheel or press `↑` / `↓` to switch to the previous/next image.
-4. Press `Alt+F` to open the name filter bar; `Enter` jumps to the next match, `Esc` clears it.
+4. Press `Ctrl+F` to open the name filter bar; `Enter` jumps to the next match, `Esc` clears it.
 5. Press `Ctrl+I` to open the Image Information panel (file / image / EXIF / GPS).
 6. Right-click → File → Recent Files / Favorites to reopen an image quickly or favorite the current one.
 7. Press `F` or use the right-click menu to enter fullscreen mode; the current image's file name is shown in the top-left corner.
@@ -153,7 +154,7 @@ This fork builds on that foundation with comprehensive enhancements: **10 UI lan
 
 ### Switching the UI Language
 
-Right-click inside the window and choose **View → Language**, then click the language you want — the interface switches instantly.
+By default the UI automatically follows your Windows display language (**Follow System**). To override temporarily, right-click and choose **View → Language**, and pick **Follow System** anytime to revert.
 
 ### Command-line Options
 
@@ -193,7 +194,7 @@ All settings are stored in the `voidImageViewer.ini` file. Common key options:
 | --- | --- | --- |
 | `language` | UI language (`-1` = auto detect, `0` = English, `1` = Chinese...) | `-1` |
 | `auto_zoom` | Enable automatic zoom settings | `1` |
-| `auto_zoom_type` | Auto zoom type (`0` = fit window, `1` = 100% / 1:1 actual size) | `1` |
+| `auto_zoom_type` | Auto zoom type (`0` = 50%, `1` = 100%, `2` = 200%, `3` = Auto fit) | `1` |
 | `fit_window_to_image` | Auto-fit the window to the image size | `1` |
 | `show_caption` | Show the window title bar | `0` (hidden) |
 | `show_menu` | Show the main menu bar | `0` (hidden) |
@@ -227,16 +228,14 @@ This project is written in standard C and depends on the Win32 API.
    cd voidImageViewer
    ```
 2. Open `vs2026/voidImageViewer.sln` in Visual Studio.
-3. Select the target platform (`x64` or `x86`) and the configuration (`Release`).
-4. Click **Build → Build Solution**. The compiled executable is placed under `vs2026/x64/Release/` (x64) or `vs2026/Release/` (x86).
+3. Select the target platform (`x64`) and the configuration (`Release`).
+4. Click **Build → Build Solution**. The compiled executable is placed under `vs2026/x64/Release/`.
 
-You can also run the one-click build script from the command line (requires Visual Studio 2026 with MSBuild available in your environment):
+To build and package both release artifacts (`release/3.8/voidImageViewer.exe` and `release/3.8/voidImageViewer-Setup.exe`), run:
 
 ```cmd
 build_release_both.bat
 ```
-
-This script builds the Release version for both x64 and Win32.
 
 ---
 

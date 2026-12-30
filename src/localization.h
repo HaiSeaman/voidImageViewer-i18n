@@ -56,7 +56,7 @@ const utf8_t *localization_get_en_us_string(localization_id_t localization_id);
 void localization_init(void);
 
 // Set and save active language
-void localization_set_language(localization_id_t lang);
+void localization_set_language(int lang);
 
 // Check if current language is Right-To-Left (Arabic)
 int localization_is_rtl(void);
@@ -431,6 +431,16 @@ enum
 	LOCALIZATION_ID_INFO_GPS_TIME,
 	LOCALIZATION_ID_INFO_COLUMN_NAME,
 	LOCALIZATION_ID_INFO_COLUMN_VALUE,
+
+	// v3.8: follow system UI language option
+	LOCALIZATION_ID_LANGUAGE_AUTO,
+	// v3.8: manual update check (About dialog)
+	LOCALIZATION_ID_UPDATE_CHECK,
+	LOCALIZATION_ID_UPDATE_CHECKING,
+	LOCALIZATION_ID_UPDATE_AVAILABLE_FORMAT,
+	LOCALIZATION_ID_UPDATE_UP_TO_DATE_FORMAT,
+	LOCALIZATION_ID_UPDATE_FAILED_FORMAT,
+	LOCALIZATION_ID_UPDATE_FAILED_PARSE,
 
 	LOCALIZATION_ID_COUNT,
 };

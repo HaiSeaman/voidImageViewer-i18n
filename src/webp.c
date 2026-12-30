@@ -63,7 +63,8 @@ int webp_load(IStream *stream,void *user_data,int (*info_callback)(void *user_da
 						{
 							WebPAnimInfo anim_info;
 							
-							if (WebPAnimDecoderGetInfo(anim_decoder,&anim_info))
+							if (WebPAnimDecoderGetInfo(anim_decoder,&anim_info) && anim_info.canvas_width && anim_info.canvas_height &&
+								((VIV_UINT64)anim_info.canvas_width * (VIV_UINT64)anim_info.canvas_height * 4 <= 0x7fffffff))
 							{
 								if (info_callback(user_data,anim_info.frame_count,anim_info.canvas_width,anim_info.canvas_height,features.has_alpha))
 								{
@@ -92,7 +93,7 @@ int webp_load(IStream *stream,void *user_data,int (*info_callback)(void *user_da
 
 											delay = 0;
 											
-											if ((DWORD)timestamp > last_timestamp)
+											if ((timestamp >= 0) && ((DWORD)timestamp > last_timestamp))
 											{
 												delay = (DWORD)timestamp - last_timestamp;
 											}
@@ -103,7 +104,10 @@ int webp_load(IStream *stream,void *user_data,int (*info_callback)(void *user_da
 												break;
 											}
 											
-											last_timestamp = timestamp;
+											if (timestamp >= 0)
+											{
+												last_timestamp = (DWORD)timestamp;
+											}
 										}
 										else
 										{

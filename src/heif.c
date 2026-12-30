@@ -42,13 +42,24 @@ void * __cdecl __imp__aligned_malloc(size_t size,size_t alignment)
 {
 	void *raw;
 	void **aligned;
+	size_t total;
 
 	if (alignment < sizeof(void *))
 	{
 		alignment = sizeof(void *);
 	}
+	if ((alignment & (alignment - 1)) != 0)
+	{
+		return NULL;
+	}
+	total = safe_size_add(size,alignment);
+	total = safe_size_add(total,sizeof(void *));
+	if (total == SIZE_MAX)
+	{
+		return NULL;
+	}
 
-	raw = HeapAlloc(GetProcessHeap(),0,size + alignment + sizeof(void *));
+	raw = HeapAlloc(GetProcessHeap(),0,total);
 	if (!raw)
 	{
 		return NULL;
@@ -132,21 +143,21 @@ int heif_get_orientation(IStream *stream)
 							heif_error merr = heif_image_handle_get_metadata(handle,ids[i],data);
 							if (merr.code == heif_error_Ok)
 							{
-								// the first 4 bytes (big-endian) are the
-								// offset to the start of the TIFF header.
+								// the first 4 bytes (big-endian) are the offset AFTER those 4 bytes
+								// to the start of the TIFF header (e.g. 6 skips "Exif\0\0").
 								{
 									BYTE *p;
-									int offset;
+									unsigned int offset;
 
 									p = (BYTE *)data;
-									offset = (int)(((unsigned int)p[0] << 24) | ((unsigned int)p[1] << 16) | ((unsigned int)p[2] << 8) | p[3]);
-									if ((offset >= 4) && ((size_t)offset < size))
+									offset = ((unsigned int)p[0] << 24) | ((unsigned int)p[1] << 16) | ((unsigned int)p[2] << 8) | p[3];
+									if ((size_t)offset <= size - 4)
 									{
 										BYTE *tiff;
 										size_t tiff_size;
 
-										tiff = p + offset;
-										tiff_size = size - offset;
+										tiff = p + 4 + offset;
+										tiff_size = size - 4 - offset;
 
 										// TIFF header: byte order + magic 42 + IFD0 offset.
 										if ((tiff_size >= 8) &&
@@ -160,8 +171,12 @@ int heif_get_orientation(IStream *stream)
 											little_endian = (tiff[0] == 'I');
 											if (((little_endian ? tiff[2] : tiff[3]) == 42) && ((little_endian ? tiff[3] : tiff[2]) == 0))
 											{
-												ifd0_offset = little_endian ? (tiff[4] | (tiff[5] << 8) | (tiff[6] << 16) | (tiff[7] << 24))
-																			  : (tiff[7] | (tiff[6] << 8) | (tiff[5] << 16) | (tiff[4] << 24));
+												{
+													unsigned int u_ifd0 = little_endian
+														? ((unsigned int)tiff[4] | ((unsigned int)tiff[5] << 8) | ((unsigned int)tiff[6] << 16) | ((unsigned int)tiff[7] << 24))
+														: ((unsigned int)tiff[7] | ((unsigned int)tiff[6] << 8) | ((unsigned int)tiff[5] << 16) | ((unsigned int)tiff[4] << 24));
+													ifd0_offset = (u_ifd0 <= 0x7fffffffU) ? (int)u_ifd0 : -1;
+												}
 
 												if ((ifd0_offset >= 0) && ((size_t)ifd0_offset + 2 <= tiff_size))
 												{
@@ -190,7 +205,7 @@ int heif_get_orientation(IStream *stream)
 														type = little_endian ? (ifd[entry_off+2] | (ifd[entry_off+3] << 8)) : (ifd[entry_off+3] | (ifd[entry_off+2] << 8));
 
 														// tag 274 (Orientation), type 3 (SHORT), value 1-8
-														if (tag == 274)
+														if ((tag == 274) && (type == 3))
 														{
 															value = little_endian ? (ifd[entry_off+8] | (ifd[entry_off+9] << 8)) : (ifd[entry_off+9] | (ifd[entry_off+8] << 8));
 															if ((value >= 1) && (value <= 8))
@@ -199,8 +214,6 @@ int heif_get_orientation(IStream *stream)
 															}
 															break;
 														}
-
-														(void)type;
 													}
 												}
 											}
@@ -315,37 +328,55 @@ int heif_load(IStream *stream,void *user_data,int (*info_callback)(void *user_da
 			goto done;
 		}
 
-		if (info_callback(user_data,1,image_wide,image_high,has_alpha))
 		{
 			struct heif_error err;
+			struct heif_decoding_options *dec_opts;
 
-			err = heif_decode_image(handle,&image,heif_colorspace_RGB,heif_chroma_interleaved_RGBA,NULL);
+			// 禁用 libheif 自动旋转/镜像，统一交由 viv 按 EXIF 旋转，避免手机 HEIC 双重旋转。
+			dec_opts = heif_decoding_options_alloc();
+			if (dec_opts)
+			{
+				dec_opts->ignore_transformations = 1;
+			}
+
+			err = heif_decode_image(handle,&image,heif_colorspace_RGB,heif_chroma_interleaved_RGBA,dec_opts);
+
+			if (dec_opts)
+			{
+				heif_decoding_options_free(dec_opts);
+			}
+
 			if (err.code == heif_error_Ok)
 			{
+				int dec_wide = heif_image_get_width(image,heif_channel_interleaved);
+				int dec_high = heif_image_get_height(image,heif_channel_interleaved);
 				const uint8_t *plane;
 				int stride;
 				BYTE *buffer;
 				DWORD buffer_size;
 				int y;
 
-				plane = heif_image_get_plane_readonly(image,heif_channel_interleaved,&stride);
-				if (plane)
+				if ((dec_wide <= 0) || (dec_high <= 0) || ((VIV_UINT64)dec_wide * (VIV_UINT64)dec_high * 4 > 0x7fffffff))
 				{
-					buffer_size = (DWORD)image_wide * (DWORD)image_high * 4;
+					goto done;
+				}
+
+				plane = heif_image_get_plane_readonly(image,heif_channel_interleaved,&stride);
+				if (plane && (stride >= dec_wide * 4) && info_callback(user_data,1,dec_wide,dec_high,has_alpha))
+				{
+					buffer_size = (DWORD)dec_wide * (DWORD)dec_high * 4;
 					buffer = (BYTE *)mem_alloc(buffer_size);
 					if (buffer)
 					{
-						// libheif may pad each row; copy row by row into a
-						// tightly packed RGBA buffer for the viv pipeline.
-						if (stride == image_wide * 4)
+						if (stride == dec_wide * 4)
 						{
 							os_copy_memory(buffer,plane,buffer_size);
 						}
 						else
 						{
-							for(y=0;y<image_high;y++)
+							for(y=0;y<dec_high;y++)
 							{
-								os_copy_memory(buffer + (size_t)y * image_wide * 4,plane + (size_t)y * stride,image_wide * 4);
+								os_copy_memory(buffer + (size_t)y * dec_wide * 4,plane + (size_t)y * stride,dec_wide * 4);
 							}
 						}
 

@@ -130,6 +130,7 @@
 #define IDC_INFO_LIST							1078
 #define IDC_INFO_COPY							1079
 #define IDC_INFO_REFRESH						1080
+#define IDC_ABOUTUPDATE							1081
 
 // Next default values for new objects
 //
@@ -138,7 +139,7 @@
 #define _APS_NO_MFC                     1
 #define _APS_NEXT_RESOURCE_VALUE        133
 #define _APS_NEXT_COMMAND_VALUE         40048
-#define _APS_NEXT_CONTROL_VALUE         1081
+#define _APS_NEXT_CONTROL_VALUE         1082
 #define _APS_NEXT_SYMED_VALUE           109
 #endif
 #endif

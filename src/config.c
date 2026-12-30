@@ -551,8 +551,8 @@ static void _config_load_settings_by_location(const wchar_t *path,int is_root)
 							p++;
 						}
 
-						// skip empty fields (eg: a trailing comma).
-						if (p > start)
+						// skip empty fields (eg: leading/trailing/double comma).
+						if ((p > start) && (*start != ','))
 						{
 							viv_key_add(i,utf8_to_int(start));
 						}

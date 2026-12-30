@@ -174,6 +174,40 @@ int main(void)
 	expect_wstr("&/= path reloaded",config_recent_get(1),L"C:\\A & B\\x=y.png");
 	expect("favorite count after reload",config_favorite_count() == CONFIG_FAVORITE_MAX - 1);
 	
+	// 6. Batch 1/2 回归校验：缺失/空 INI、负数 %f、NULL %s/%S、INT64_MIN。
+	{
+		wchar_t fmt_buf[STRING_SIZE];
+		HANDLE h;
+		wchar_t empty_ini[1024];
+		ini_t *bad_ini;
+
+		bad_ini = ini_open(L"C:\\no_such_dir_viv_test\\missing.ini",(const utf8_t *)"voidImageViewer");
+		expect("ini_open missing file returns NULL",bad_ini == NULL);
+
+		wcscpy(empty_ini,ini_path);
+		wcscat(empty_ini,L".empty");
+		h = CreateFileW(empty_ini,GENERIC_WRITE,0,NULL,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,NULL);
+		if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+		bad_ini = ini_open(empty_ini,(const utf8_t *)"voidImageViewer");
+		expect("ini_open empty file returns NULL",bad_ini == NULL);
+		DeleteFileW(empty_ini);
+
+		string_printf(fmt_buf,"%f",-1.25);
+		expect_wstr("string_printf negative %f",fmt_buf,L"-1.250");
+
+		string_printf(fmt_buf,"%.1f",-0.0);
+		expect("string_printf -0.0 valid",fmt_buf[0] != 0);
+
+		string_printf(fmt_buf,"%s|%S",(const char *)NULL,(const wchar_t *)NULL);
+		expect("string_printf NULL %s/%S safe",fmt_buf[0] == L'|');
+
+		string_format_number(fmt_buf,(-9223372036854775807LL - 1));
+		expect("string_format_number INT64_MIN starts with minus",fmt_buf[0] == L'-');
+
+		string_copy_utf8_string(fmt_buf,(const utf8_t *)"A\xF0\x9F\x98\x80" "B");
+		expect("utf8 4-byte emoji decoded to surrogate pair",fmt_buf[0] == L'A' && fmt_buf[1] == 0xD83D && fmt_buf[2] == 0xDE00 && fmt_buf[3] == L'B' && fmt_buf[4] == 0);
+	}
+	
 	DeleteFileW(ini_path);
 	
 	printf("%s: %d assertion(s) failed\n",failure_count ? "FAILURE" : "SUCCESS",failure_count);

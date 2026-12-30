@@ -79,7 +79,7 @@ ini_t *ini_open(const wchar_t *filename,const utf8_t *ascii_section)
 
 		size = GetFileSize(h,0);
 		
-		if (size)
+		if ((size != INVALID_FILE_SIZE) && (size > 0))
 		{
 			char *buf;
 			DWORD numread;

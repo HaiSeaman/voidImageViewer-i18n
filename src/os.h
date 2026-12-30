@@ -73,6 +73,7 @@ int os_shell_execute(HWND hwnd,const wchar_t *filename,int wait,const char *verb
 int os_browse_for_folder(HWND parent,wchar_t *filename);
 VIV_UINT64 os_get_tick_count(void);
 VIV_UINT64 os_get_tick_freq(void);
+VIV_UINT64 os_get_tick_ms(void);
 WNDPROC os_set_window_proc(HWND hwnd,WNDPROC proc);
 int os_statusbar_index_from_x(HWND statusbar_hwnd,int x);
 int os_is_windows_7_or_later(void);

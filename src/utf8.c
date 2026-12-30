@@ -120,7 +120,7 @@ int utf8_to_int(const utf8_t *str)
 utf8_t *utf8_skip_utf8_header(const utf8_t *p)
 {
 	// skip UTF-8 header
-	if ((p[0] == 0xEF) && (p[1] == 0xBB) && (p[2] == 0xBF)) 
+	if ((p[0] == 0xEF) && (p[1] == 0xBB) && (p[2] == 0xBF)) /* safe: short-circuit stops at NUL */
 	{
 		return (utf8_t *)(p + 3);
 	}
